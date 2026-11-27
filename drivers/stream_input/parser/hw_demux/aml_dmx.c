@@ -1384,9 +1384,94 @@ static inline int dmx_get_afifo_size(struct aml_asyncfifo *afifo)
 	return afifo->secure_enable && afifo->blk.len ? afifo->blk.len : asyncfifo_buf_len;
 }
 
-static int gtx_sw_feed(struct dvb_demux_feed *feed)
+static int dmx_enable(struct aml_dmx *dmx);
+
+/* The FIFO interrupt and filter changes share dvb->slock. */
+static bool gtx_has_fifo(struct aml_dmx *dmx)
 {
+	struct aml_dvb *dvb = dmx->demux.priv;
+	int i;
+
+	for (i = 0; i < dvb->async_fifo_total_count; i++) {
+		struct aml_asyncfifo *fifo = &dvb->asyncfifo[i];
+
+		if (fifo->init && fifo->source == dmx->id && !fifo->secure_enable)
+			return true;
+	}
+	return false;
+}
+
+static int gtx_fifo_get(struct aml_dmx *dmx)
+{
+	if (!gtx_has_fifo(dmx))
+		return -ENODEV;
+	dmx->feed_count++;
+	if (++dmx->tap_users == 1) {
+		dmx->tap_demux.tsbufp = 0;
+		dmx_enable(dmx);
+	}
 	return 0;
+}
+
+static void gtx_fifo_put(struct aml_dmx *dmx)
+{
+	dmx->feed_count--;
+	if (!--dmx->tap_users)
+		dmx_enable(dmx);
+}
+
+/* TS taps already own a reference through aml_dmx_hw_start_feed(). */
+static int gtx_start_sw_feed(struct dvb_demux_feed *feed)
+{
+	struct aml_dmx *dmx = feed->demux->priv;
+	struct aml_dvb *dvb = dmx->demux.priv;
+	unsigned long flags;
+	int ret;
+
+	if (feed->type != DMX_TYPE_SEC)
+		return 0;
+	spin_lock_irqsave(&dvb->slock, flags);
+	ret = gtx_fifo_get(dmx);
+	spin_unlock_irqrestore(&dvb->slock, flags);
+	return ret;
+}
+
+static int gtx_stop_sw_feed(struct dvb_demux_feed *feed)
+{
+	struct aml_dmx *dmx = feed->demux->priv;
+	struct aml_dvb *dvb = dmx->demux.priv;
+	unsigned long flags;
+
+	if (feed->type != DMX_TYPE_SEC)
+		return 0;
+	spin_lock_irqsave(&dvb->slock, flags);
+	gtx_fifo_put(dmx);
+	spin_unlock_irqrestore(&dvb->slock, flags);
+	return 0;
+}
+
+static int gtx_allocate_section(struct dmx_demux *demux, struct dmx_section_feed **feed,
+				dmx_section_cb callback)
+{
+	struct aml_dmx *dmx = container_of(demux, struct aml_dmx, demux.dmx);
+	struct dmx_demux *sw = &dmx->tap_demux.dmx;
+	struct aml_dvb *dvb = dmx->demux.priv;
+	unsigned long flags;
+	bool use_fifo;
+
+	spin_lock_irqsave(&dvb->slock, flags);
+	use_fifo = gtx_has_fifo(dmx) && demux->frontend && demux->frontend->source != DMX_MEMORY_FE;
+	spin_unlock_irqrestore(&dvb->slock, flags);
+	/* Both demuxes were initialized by dvb_dmx_init(). Its original
+	 * allocator preserves masks, CRC checks, oneshot and timeout. */
+	return sw->allocate_section_feed(use_fifo ? sw : demux, feed, callback);
+}
+
+static int gtx_release_section(struct dmx_demux *demux, struct dmx_section_feed *feed)
+{
+	struct aml_dmx *dmx = container_of(demux, struct aml_dmx, demux.dmx);
+
+	return dmx->tap_demux.dmx.release_section_feed(feed->parent, feed);
 }
 
 static bool gtx_edvr_feed(struct dvb_demux_feed *feed)
@@ -1409,12 +1494,20 @@ static int gtx_forward_ts(const u8 *a, size_t alen, const u8 *b, size_t blen,
 int gtx_taps_init(struct aml_dmx *dmx)
 {
 	struct dvb_demux *sw = &dmx->tap_demux;
+	int ret;
 
 	if (!of_machine_is_compatible("gtmedia,gtx-combo"))
 		return 0;
 	sw->feednum = sw->filternum = FILTER_COUNT;
-	sw->start_feed = sw->stop_feed = gtx_sw_feed;
-	return dvb_dmx_init(sw);
+	sw->priv = dmx;
+	sw->start_feed = gtx_start_sw_feed;
+	sw->stop_feed = gtx_stop_sw_feed;
+	ret = dvb_dmx_init(sw);
+	if (ret < 0)
+		return ret;
+	dmx->demux.dmx.allocate_section_feed = gtx_allocate_section;
+	dmx->demux.dmx.release_section_feed = gtx_release_section;
+	return 0;
 }
 
 static int gtx_tap_open(struct aml_dmx *dmx, struct dvb_demux_feed *feed)
@@ -5272,7 +5365,7 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 	bool selective = dmx->tap_demux.feed && gtx_edvr_feed(dvbdmxfeed);
 	bool mirror = dmx->tap_demux.feed && (selective || DVR_FEED(dvbdmxfeed));
 	unsigned long flags;
-	int ret = 0, i;
+	int ret = 0;
 
 	if (mirror) {
 		ret = gtx_tap_open(dmx, dvbdmxfeed);
@@ -5281,20 +5374,7 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 	}
 	spin_lock_irqsave(&dvb->slock, flags);
 	if (selective) {
-		ret = -ENODEV;
-		for (i = 0; i < dvb->async_fifo_total_count; i++) {
-			struct aml_asyncfifo *fifo = &dvb->asyncfifo[i];
-
-			if (!fifo->init || fifo->source != dmx->id || fifo->secure_enable)
-				continue;
-			dmx->feed_count++;
-			if (++dmx->tap_users == 1) {
-				dmx->tap_demux.tsbufp = 0;
-				dmx_enable(dmx);
-			}
-			ret = 0;
-			break;
-		}
+		ret = gtx_fifo_get(dmx);
 	} else {
 		ret = dmx_add_feed(dmx, dvbdmxfeed);
 	}
@@ -5312,11 +5392,8 @@ int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed)
 
 	spin_lock_irqsave(&dvb->slock, flags);
 	if (dmx->tap_demux.feed && gtx_edvr_feed(dvbdmxfeed)) {
-		if (dmx->tap_feeds[dvbdmxfeed->index]) {
-			dmx->feed_count--;
-			if (!--dmx->tap_users)
-				dmx_enable(dmx);
-		}
+		if (dmx->tap_feeds[dvbdmxfeed->index])
+			gtx_fifo_put(dmx);
 	} else {
 		dmx_remove_feed(dmx, dvbdmxfeed);
 	}
