@@ -629,7 +629,7 @@ out:
 	return ret;
 }
 
-static int gtx_ci_pid(struct aml_dsc *dsc, const struct ca_pid *pid)
+static int gtx_ci_pid(struct aml_dsc *dsc, int demux, const struct ca_pid *pid)
 {
 	unsigned long flags;
 	bool enable = pid->index == 0xa0;
@@ -640,11 +640,11 @@ static int gtx_ci_pid(struct aml_dsc *dsc, const struct ca_pid *pid)
 	spin_lock_irqsave(&dsc->dvb->slock, flags);
 	if (enable && !dsc->ci_route) {
 		if (dsc->source != -1 || dsc->dst != -1 ||
-		    dsc->dvb->dsc[1].dst == AM_TS_SRC_DMX0) {
+		    dsc->dvb->dsc[1].dst == AM_TS_SRC_DMX0 + demux) {
 			ret = -EBUSY;
 			goto out;
 		}
-		ret = gtx_dsc_route_locked(dsc, 0);
+		ret = gtx_dsc_route_locked(dsc, demux);
 		if (ret)
 			goto out;
 		dsc->ci_route = true;
@@ -713,13 +713,16 @@ static int dvb_dsc_do_ioctl(struct file *file, unsigned int cmd, void *parg)
 		bool claimed;
 
 		spin_lock_irqsave(&dvb->slock, flags);
-		/* CI+ uses the existing slot-0 return path. A different open of
-		 * ca0 may concurrently own CSA channels on bank 1.
+		/* The physical CAM uses bank 0. Its input follows the CA device
+		 * selected for this service, independently of the bank number.
 		 */
 		claimed = !dsc->ci_owner;
-		if (ctx->ca->demux || (dsc->ci_owner && dsc->ci_owner != ctx) ||
+		if ((dsc->ci_owner && dsc->ci_owner != ctx) ||
 		    gtx_ca_has_channels(ctx) || dsc->ca_managed)
 			ret = -EBUSY;
+		else if (cmd == CA_SET_PID && ((struct ca_pid *)parg)->index == 0xa0 &&
+			 !gtx_ca_hardware_input(ctx))
+			ret = -EOPNOTSUPP;
 		else
 			dsc->ci_owner = ctx;
 		spin_unlock_irqrestore(&dvb->slock, flags);
@@ -737,7 +740,7 @@ static int dvb_dsc_do_ioctl(struct file *file, unsigned int cmd, void *parg)
 		}
 #endif
 		else
-			ret = gtx_ci_pid(dsc, parg);
+			ret = gtx_ci_pid(dsc, ctx->ca->demux, parg);
 		if (ret && claimed) {
 			spin_lock_irqsave(&dvb->slock, flags);
 			gtx_ca_reset(ctx);
