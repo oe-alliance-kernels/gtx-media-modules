@@ -277,7 +277,7 @@ static int aml_dvb_dmx_init(struct aml_dvb *advb, struct aml_dmx *dmx, int id)
 	if (ret < 0)
 		goto error_taps_init;
 
-	dmx->dmxdev.filternum = dmx->demux.feednum;
+	dmx->dmxdev.filternum = max(dmx->tap_demux.filternum, dmx->demux.feednum);
 	dmx->dmxdev.demux = &dmx->demux.dmx;
 	dmx->dmxdev.capabilities = 0;
 	ret = dvb_dmxdev_init(&dmx->dmxdev, padapter);

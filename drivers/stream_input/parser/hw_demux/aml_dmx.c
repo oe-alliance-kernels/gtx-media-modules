@@ -1516,7 +1516,7 @@ int gtx_taps_init(struct aml_dmx *dmx)
 
 	if (!of_machine_is_compatible("gtmedia,gtx-combo"))
 		return 0;
-	sw->feednum = sw->filternum = FILTER_COUNT;
+	sw->feednum = sw->filternum = 96;
 	sw->priv = dmx;
 	sw->start_feed = gtx_start_sw_feed;
 	sw->stop_feed = gtx_stop_sw_feed;
