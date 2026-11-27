@@ -1492,6 +1492,23 @@ static int gtx_forward_ts(const u8 *a, size_t alen, const u8 *b, size_t blen,
 	return feed->cb.ts(a, alen, b, blen, &feed->feed.ts, flags);
 }
 
+static int gtx_file_decoder_packet(struct dvb_demux_feed *feed,
+				   const u8 *buf, size_t len)
+{
+	struct aml_dmx *dmx = (struct aml_dmx *)feed->demux;
+	u32 pcr;
+
+	if (feed->pes_type != DMX_PES_PCR0 || feed->priv != &dmx->mem_fe ||
+	    len != 188 || buf[0] != 0x47 || (buf[1] & 0x80) ||
+	    !(buf[3] & 0x20) || buf[4] < 7 || buf[4] > 183 || !(buf[5] & 0x10))
+		return 0;
+	/* tsync and the hardware PCR register both use the low 32 bits. */
+	pcr = ((u32)buf[6] << 25) | (buf[7] << 17) | (buf[8] << 9) |
+	      (buf[9] << 1) | (buf[10] >> 7);
+	gtx_pcr_file_update(dmx->id, pcr, buf[5] & 0x80);
+	return 0;
+}
+
 int gtx_taps_init(struct aml_dmx *dmx)
 {
 	struct dvb_demux *sw = &dmx->tap_demux;
@@ -1506,6 +1523,7 @@ int gtx_taps_init(struct aml_dmx *dmx)
 	ret = dvb_dmx_init(sw);
 	if (ret < 0)
 		return ret;
+	dmx->demux.write_to_decoder = gtx_file_decoder_packet;
 	dmx->demux.dmx.allocate_section_feed = gtx_allocate_section;
 	dmx->demux.dmx.release_section_feed = gtx_release_section;
 	return 0;
@@ -5374,6 +5392,8 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 	/* dvr writes feed this demux directly through dvbdmx_write(). */
 	if (dmx->tap_demux.feed && dmx->demux.dmx.frontend == &dmx->mem_fe) {
 		dvbdmxfeed->priv = &dmx->mem_fe;
+		if (primary_pcr)
+			gtx_pcr_file_start(dmx->id);
 		return 0;
 	}
 
@@ -5417,6 +5437,9 @@ int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed)
 
 	/* dvr may already have restored the previous frontend on close. */
 	if (dvbdmxfeed->priv == &dmx->mem_fe) {
+		if (dvbdmxfeed->type == DMX_TYPE_TS && dvbdmxfeed->pes_type == DMX_PES_PCR0 &&
+		    (dvbdmxfeed->ts_type & TS_DECODER))
+			gtx_pcr_file_stop(dmx->id);
 		dvbdmxfeed->priv = NULL;
 		return 0;
 	}

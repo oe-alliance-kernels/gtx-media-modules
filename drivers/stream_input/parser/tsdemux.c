@@ -18,6 +18,8 @@
  * Description:
  */
 #include "gtx_pcr.h"
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -1573,6 +1575,45 @@ void tsdemux_set_demux(int dev)
  * the legacy multiplexed parser. tsync must read that same demux. */
 static int gtx_pcr_demux = -1;
 static u32 gtx_first_pcr;
+static DEFINE_SPINLOCK(gtx_pcr_lock);
+static bool gtx_file_source;
+static u32 gtx_file_base;
+static u64 gtx_file_anchor_ns, gtx_file_packet_ns;
+
+/* The file writer delivers a batch per wakeup. Run at 90 kHz between
+ * batches, and stop extrapolating when the reader pauses or starves. */
+static u32 gtx_file_ticks(u64 ns)
+{
+	return div_u64(ns * 9, 100000);
+}
+
+void gtx_pcr_file_update(int demux, u32 pcr, bool discontinuity)
+{
+	unsigned long flags;
+	u64 now;
+	s32 error;
+
+	spin_lock_irqsave(&gtx_pcr_lock, flags);
+	if (!gtx_file_source || gtx_pcr_demux != demux)
+		goto out;
+	now = ktime_get_ns();
+	if (!gtx_file_packet_ns || discontinuity ||
+	    now - gtx_file_packet_ns > NSEC_PER_SEC / 2) {
+		gtx_first_pcr = gtx_file_base = pcr;
+	} else {
+		u32 predicted = gtx_file_base + gtx_file_ticks(now - gtx_file_anchor_ns);
+
+		error = (s32)(pcr - predicted);
+		if (error > 22500 || error < -22500)
+			gtx_first_pcr = gtx_file_base = pcr;
+		else
+			gtx_file_base = predicted + error / 16;
+	}
+	gtx_file_anchor_ns = gtx_file_packet_ns = now;
+out:
+	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_file_update);
 
 int gtx_pcr_clock_divider(void)
 {
@@ -1593,21 +1634,72 @@ int gtx_pcr_clock_divider(void)
 }
 EXPORT_SYMBOL_GPL(gtx_pcr_clock_divider);
 
+static void gtx_pcr_start(int demux, bool file)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gtx_pcr_lock, flags);
+	WRITE_ONCE(gtx_first_pcr, 0);
+	gtx_file_packet_ns = 0;
+	gtx_file_source = file;
+	WRITE_ONCE(gtx_pcr_demux, demux);
+	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
+}
+
 void gtx_pcr_select(int demux)
 {
-	WRITE_ONCE(gtx_first_pcr, 0);
-	WRITE_ONCE(gtx_pcr_demux, demux);
+	gtx_pcr_start(demux, false);
 }
 EXPORT_SYMBOL_GPL(gtx_pcr_select);
 
+void gtx_pcr_file_start(int demux)
+{
+	gtx_pcr_start(demux, true);
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_file_start);
+
+static void gtx_pcr_stop(int demux, bool file)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gtx_pcr_lock, flags);
+	if (gtx_pcr_demux == demux && gtx_file_source == file) {
+		WRITE_ONCE(gtx_pcr_demux, -1);
+		gtx_file_source = false;
+		gtx_file_packet_ns = 0;
+	}
+	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
+}
+
 void gtx_pcr_release(int demux)
 {
-	cmpxchg(&gtx_pcr_demux, demux, -1);
+	gtx_pcr_stop(demux, false);
 }
 EXPORT_SYMBOL_GPL(gtx_pcr_release);
 
+void gtx_pcr_file_stop(int demux)
+{
+	gtx_pcr_stop(demux, true);
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_file_stop);
+
 static u32 gtx_read_pcr(int demux)
 {
+	unsigned long flags;
+	u32 value = 0;
+
+	spin_lock_irqsave(&gtx_pcr_lock, flags);
+	if (gtx_file_source || demux != gtx_pcr_demux) {
+		if (gtx_file_source && demux == gtx_pcr_demux && gtx_file_packet_ns) {
+			u64 elapsed = ktime_get_ns() - gtx_file_anchor_ns;
+
+			if (elapsed <= NSEC_PER_SEC / 2)
+				value = gtx_file_base + gtx_file_ticks(elapsed);
+		}
+		spin_unlock_irqrestore(&gtx_pcr_lock, flags);
+		return value;
+	}
+	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
 	switch (demux) {
 	case 0: return READ_DEMUX_REG(PCR_DEMUX);
 	case 1: return READ_DEMUX_REG(PCR_DEMUX_2);
