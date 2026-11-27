@@ -217,6 +217,8 @@ static void aml_dvb_dmx_release(struct aml_dvb *advb, struct aml_dmx *dmx)
 		dmx->demux.dmx.remove_frontend(&dmx->demux.dmx, &dmx->hw_fe[i]);
 
 	dvb_dmxdev_release(&dmx->dmxdev);
+	if (dmx->tap_demux.feed)
+		dvb_dmx_release(&dmx->tap_demux);
 	dvb_dmx_release(&dmx->demux);
 	pr_inf("[dmx_kpi] %s Exit.\n", __func__);
 }
@@ -270,6 +272,10 @@ static int aml_dvb_dmx_init(struct aml_dvb *advb, struct aml_dmx *dmx, int id)
 		pr_error("dvb_dmx failed: error %d\n", ret);
 		goto error_dmx_init;
 	}
+
+	ret = gtx_taps_init(dmx);
+	if (ret < 0)
+		goto error_taps_init;
 
 	dmx->dmxdev.filternum = dmx->demux.feednum;
 	dmx->dmxdev.demux = &dmx->demux.dmx;
@@ -352,6 +358,9 @@ error_add_hw_fe:
 	}
 	dvb_dmxdev_release(&dmx->dmxdev);
 error_dmxdev_init:
+	if (dmx->tap_demux.feed)
+		dvb_dmx_release(&dmx->tap_demux);
+error_taps_init:
 	dvb_dmx_release(&dmx->demux);
 error_dmx_init:
 	return ret;

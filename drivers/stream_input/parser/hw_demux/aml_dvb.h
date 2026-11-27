@@ -171,6 +171,9 @@ struct aml_dmx {
 	struct dvb_demux     demux;
 	struct dmxdev        dmxdev;
 	int                  id;
+	struct dvb_demux     tap_demux;
+	struct dmx_ts_feed   *tap_feeds[FILTER_COUNT];
+	unsigned int         tap_users;
 	int                  feed_count;
 	int                  chan_count;
 	enum aml_ts_source_t      source;
@@ -324,6 +327,7 @@ struct aml_dvb {
 /*AMLogic demux interface*/
 extern int aml_dmx_hw_init(struct aml_dmx *dmx);
 extern int aml_dmx_hw_deinit(struct aml_dmx *dmx);
+int gtx_taps_init(struct aml_dmx *dmx);
 extern int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed);
 extern int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed);
 extern int aml_dmx_hw_set_idle_source(struct dmx_demux *demux, dmx_source_t src);
