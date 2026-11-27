@@ -134,6 +134,12 @@ struct aml_dsc_channel {
 };
 
 struct aml_dsc {
+	/* Slot 0 content-control session, owned by the exclusive CA descriptor. */
+	struct mutex ci_mutex;
+	u8 ci_material[2][2][DSC_KEY_SIZE_MAX];
+	u8 ci_valid[2];
+	unsigned long ci_channels;
+	bool ci_route;
 	struct dvb_device   *dev;
 	struct aml_dsc_channel channel[DSC_COUNT];
 	enum aml_ts_source_t   source;

@@ -419,6 +419,10 @@ static void dsc_channel_free(struct aml_dsc_channel *ch)
 	dsc_set_pid(ch, 0x1fff);
 	dsc_release();
 
+	memzero_explicit(ch->even, sizeof(ch->even));
+	memzero_explicit(ch->odd, sizeof(ch->odd));
+	memzero_explicit(ch->even_iv, sizeof(ch->even_iv));
+	memzero_explicit(ch->odd_iv, sizeof(ch->odd_iv));
 	ch->pid   = 0x1fff;
 	ch->set = 0;
 	ch->work_mode = -1;
@@ -431,6 +435,9 @@ static void dsc_reset(struct aml_dsc *dsc)
 
 	for (i = 0; i < DSC_COUNT; i++)
 		dsc_channel_free(&dsc->channel[i]);
+	memzero_explicit(dsc->ci_material, sizeof(dsc->ci_material));
+	memset(dsc->ci_valid, 0, sizeof(dsc->ci_valid));
+	dsc->ci_channels = 0;
 }
 
 static int get_dsc_key_work_mode(enum ca_cw_type cw_type)
@@ -529,10 +536,138 @@ static int dsc_set_cw(struct aml_dsc *dsc, struct ca_descr_ex *d)
 	}
 
 	/*do key set*/
-	dsc_set_key(ch, d->flags, d->type, d->cw);
+	if (dsc_set_key(ch, d->flags, d->type, d->cw))
+		return -EIO;
 	dsc_ciplus_switch_check(ch, d->type);
 
 	return 0;
+}
+
+/* Enigma2 sends the negotiated CAM return-link material to the CA device
+ * before it assigns the elementary-stream PIDs. Keep it per CA session and
+ * use the SM1's existing CBC path for the selected hardware channels.
+ */
+struct gtx_ca_data {
+	unsigned int index, parity, type, length;
+	u8 __user *data;
+};
+#define GTX_CA_SET_DATA _IOW('o', 137, struct gtx_ca_data)
+#ifdef CONFIG_COMPAT
+struct gtx_ca_data32 {
+	unsigned int index, parity, type, length;
+	compat_uptr_t data;
+};
+#define GTX_CA_SET_DATA32 _IOW('o', 137, struct gtx_ca_data32)
+#endif
+
+static int gtx_ci_apply(struct aml_dsc *dsc, int index, int parity)
+{
+	static const enum ca_cw_type types[][2] = {
+		{ CA_CW_AES_EVEN_IV, CA_CW_AES_EVEN },
+		{ CA_CW_AES_ODD_IV, CA_CW_AES_ODD },
+	};
+	struct ca_descr_ex data = { .index = index, .mode = -1 };
+	int type, ret = 0;
+
+	if (dsc->ci_valid[parity] != 3)
+		return 0;
+	dsc->channel[index].mode = CBC_MODE;
+	for (type = 0; type < 2; type++) {
+		data.type = types[parity][type];
+		memcpy(data.cw, dsc->ci_material[parity][type], DSC_KEY_SIZE_MAX);
+		ret = dsc_set_cw(dsc, &data);
+		if (ret)
+			break;
+	}
+	memzero_explicit(&data, sizeof(data));
+	return ret;
+}
+
+static int gtx_ci_material(struct aml_dsc *dsc, const struct gtx_ca_data *data)
+{
+	unsigned long flags;
+	u8 value[DSC_KEY_SIZE_MAX] = {};
+	int i, ret = 0;
+
+	if (dsc->id || data->index || data->type > 1 || data->parity > 1 ||
+	    data->length != sizeof(value))
+		return -EINVAL;
+	if (copy_from_user(value, data->data, sizeof(value))) {
+		ret = -EFAULT;
+		goto out;
+	}
+	spin_lock_irqsave(&dsc->dvb->slock, flags);
+	memcpy(dsc->ci_material[data->parity][data->type], value, sizeof(value));
+	/* E2 supplies a new key first, then its matching IV. */
+	if (data->type == 1)
+		dsc->ci_valid[data->parity] = 0;
+	dsc->ci_valid[data->parity] |= BIT(data->type);
+	for_each_set_bit(i, &dsc->ci_channels, DSC_COUNT) {
+		ret = gtx_ci_apply(dsc, i, data->parity);
+		if (ret)
+			break;
+	}
+	spin_unlock_irqrestore(&dsc->dvb->slock, flags);
+out:
+	memzero_explicit(value, sizeof(value));
+	return ret;
+}
+
+static int gtx_ci_pid(struct aml_dsc *dsc, const struct ca_pid *pid)
+{
+	unsigned long flags;
+	bool enable = pid->index == 0xa0;
+	int i, free_index = -1, ret = 0;
+
+	if (dsc->id || pid->pid >= 0x1fff || (!enable && pid->index != 0x80))
+		return -EINVAL;
+	if (enable && !dsc->ci_route) {
+		if (dsc->source != -1 || dsc->dst != -1)
+			return -EBUSY;
+		ret = aml_dsc_hw_set_source(dsc, DMX_SOURCE_FRONT0_OFFSET,
+					   DMX_SOURCE_FRONT0_OFFSET);
+		if (ret)
+			return ret;
+		dsc->ci_route = true;
+	}
+	spin_lock_irqsave(&dsc->dvb->slock, flags);
+	for (i = 0; i < DSC_COUNT; i++) {
+		struct aml_dsc_channel *ch = &dsc->channel[i];
+		if (!ch->used) {
+			if (free_index < 0)
+				free_index = i;
+		} else if (ch->pid == pid->pid) {
+			if (!test_bit(i, &dsc->ci_channels))
+				ret = -EBUSY;
+			else if (!enable) {
+				dsc_channel_free(ch);
+				clear_bit(i, &dsc->ci_channels);
+			}
+			goto out;
+		}
+	}
+	if (enable) {
+		if (free_index < 0) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		dsc_channel_alloc(dsc, free_index, pid->pid);
+		set_bit(free_index, &dsc->ci_channels);
+		ret = gtx_ci_apply(dsc, free_index, 0);
+		if (!ret)
+			ret = gtx_ci_apply(dsc, free_index, 1);
+		if (ret) {
+			clear_bit(free_index, &dsc->ci_channels);
+			dsc_channel_free(&dsc->channel[free_index]);
+		}
+	}
+out:
+	spin_unlock_irqrestore(&dsc->dvb->slock, flags);
+	if (!dsc->ci_channels && dsc->ci_route) {
+		aml_dsc_hw_set_source(dsc, -1, -1);
+		dsc->ci_route = false;
+	}
+	return ret;
 }
 
 static int dvb_dsc_do_ioctl(struct file *file, unsigned int cmd,
@@ -545,6 +680,23 @@ static int dvb_dsc_do_ioctl(struct file *file, unsigned int cmd,
 	int ret = 0;
 	unsigned long flags;
 
+	if (cmd == GTX_CA_SET_DATA)
+		return gtx_ci_material(dsc, parg);
+#ifdef CONFIG_COMPAT
+	if (cmd == GTX_CA_SET_DATA32) {
+		const struct gtx_ca_data32 *in = parg;
+		struct gtx_ca_data data = { in->index, in->parity, in->type,
+					    in->length, compat_ptr(in->data) };
+		return gtx_ci_material(dsc, &data);
+	}
+#endif
+	if (cmd == CA_SET_PID && (((struct ca_pid *)parg)->index == 0xa0 ||
+				  ((struct ca_pid *)parg)->index == 0x80))
+		return gtx_ci_pid(dsc, parg);
+	if (cmd == CA_RESET && dsc->ci_route) {
+		aml_dsc_hw_set_source(dsc, -1, -1);
+		dsc->ci_route = false;
+	}
 	spin_lock_irqsave(&dvb->slock, flags);
 
 	switch (cmd) {
@@ -697,7 +849,13 @@ out:
 static long dvb_dsc_ioctl(struct file *file, unsigned int cmd,
 			  unsigned long arg)
 {
-	return dvb_dsc_usercopy(file, cmd, arg, dvb_dsc_do_ioctl);
+	struct aml_dsc *dsc = ((struct dvb_device *)file->private_data)->priv;
+	long ret;
+
+	mutex_lock(&dsc->ci_mutex);
+	ret = dvb_dsc_usercopy(file, cmd, arg, dvb_dsc_do_ioctl);
+	mutex_unlock(&dsc->ci_mutex);
+	return ret;
 }
 
 static int dvb_dsc_release(struct inode *inode, struct file *file)
@@ -707,6 +865,10 @@ static int dvb_dsc_release(struct inode *inode, struct file *file)
 	struct aml_dvb *dvb = dsc->dvb;
 	unsigned long flags;
 
+	if (dsc->ci_route) {
+		aml_dsc_hw_set_source(dsc, -1, -1);
+		dsc->ci_route = false;
+	}
 	spin_lock_irqsave(&dvb->slock, flags);
 
 	dsc_reset(dsc);
@@ -812,6 +974,7 @@ static int aml_dvb_dsc_init(struct aml_dvb *advb,
 		dsc->channel[i].dsc   = dsc;
 	}
 	dsc->dvb = advb;
+	mutex_init(&dsc->ci_mutex);
 	dsc->id = id;
 	dsc->source = -1;
 	dsc->dst = -1;
