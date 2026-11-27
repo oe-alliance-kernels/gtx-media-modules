@@ -5226,7 +5226,8 @@ int sf_dmx_track_source(struct aml_dmx *dmx)
 	return 0;
 }
 
-int aml_dmx_hw_set_source(struct dmx_demux *demux, dmx_source_t src)
+static int aml_dmx_set_source(struct dmx_demux *demux, dmx_source_t src,
+			      bool idle_only)
 {
 	struct aml_dmx *dmx = (struct aml_dmx *)demux;
 	struct aml_dvb *dvb = (struct aml_dvb *)dmx->demux.priv;
@@ -5285,7 +5286,9 @@ int aml_dmx_hw_set_source(struct dmx_demux *demux, dmx_source_t src)
 		break;
 	}
 
-	if (hw_src != dmx->source) {
+	if (hw_src != dmx->source && idle_only && dmx->feed_count) {
+		ret = -EBUSY;
+	} else if (hw_src != dmx->source) {
 		dmx->source = hw_src;
 		dmx_reset_dmx_hw_ex_unlock(dvb, dmx, 0);
 		sf_dmx_track_source(dmx);
@@ -5294,6 +5297,16 @@ int aml_dmx_hw_set_source(struct dmx_demux *demux, dmx_source_t src)
 	spin_unlock_irqrestore(&dvb->slock, flags);
 
 	return ret;
+}
+
+int aml_dmx_hw_set_source(struct dmx_demux *demux, dmx_source_t src)
+{
+	return aml_dmx_set_source(demux, src, false);
+}
+
+int aml_dmx_hw_set_idle_source(struct dmx_demux *demux, dmx_source_t src)
+{
+	return aml_dmx_set_source(demux, src, true);
 }
 
 #define IS_SRC_DMX(_src) ((_src) >= AM_TS_SRC_DMX0 && (_src) <= AM_TS_SRC_DMX2)

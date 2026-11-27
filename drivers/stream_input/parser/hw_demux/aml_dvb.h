@@ -326,6 +326,7 @@ extern int aml_dmx_hw_init(struct aml_dmx *dmx);
 extern int aml_dmx_hw_deinit(struct aml_dmx *dmx);
 extern int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed);
 extern int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed);
+extern int aml_dmx_hw_set_idle_source(struct dmx_demux *demux, dmx_source_t src);
 extern int aml_dmx_hw_set_source(struct dmx_demux *demux,
 					dmx_source_t src);
 extern int aml_stb_hw_set_source(struct aml_dvb *dvb, dmx_source_t src);

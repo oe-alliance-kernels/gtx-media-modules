@@ -155,6 +155,55 @@ long aml_stb_get_base(int id)
 	}
 	return 0;
 }
+static int gtx_set_demux_source(struct dmxdev *dmxdev, unsigned int source)
+{
+	struct aml_dmx *dmx = container_of(dmxdev, struct aml_dmx, dmxdev);
+	struct aml_dvb *dvb = dmx->demux.priv;
+	struct dvb_adapter *adapter = dmxdev->dvbdev->adapter;
+	dmx_source_t input;
+	unsigned int port;
+
+	if (source <= DMX_SOURCE_FRONT3) {
+		port = READ_ONCE(adapter->legacy_frontend_ts[source]);
+		if (!port)
+			return -ENODEV;
+		port--;
+		if (port >= dvb->ts_in_total_count ||
+		    dvb->ts[port].mode == AM_TS_DISABLE)
+			return -ENODEV;
+		if (!dmxdev->demux->frontend)
+			return -ENODEV;
+		if (dmxdev->demux->frontend->source == DMX_MEMORY_FE)
+			return -EBUSY;
+		input = DMX_SOURCE_FRONT0 + port;
+	} else if (source == DMX_SOURCE_DVR0) {
+		if (!dmxdev->demux->write)
+			return -EOPNOTSUPP;
+		input = DMX_SOURCE_DVR0;
+	} else if (source >= DMX_SOURCE_DVR1 && source <= DMX_SOURCE_DVR3) {
+		return -EOPNOTSUPP;
+	} else {
+		return -EINVAL;
+	}
+
+	return aml_dmx_hw_set_idle_source(dmxdev->demux, input);
+}
+
+static void gtx_enable_demux_source(struct aml_dvb *dvb, bool enable)
+{
+	int i;
+
+	if (!of_machine_is_compatible("gtmedia,gtx-combo"))
+		return;
+	for (i = 0; i < DMX_DEV_COUNT; i++) {
+		struct dmxdev *dmxdev = &dvb->dmx[i].dmxdev;
+
+		mutex_lock(&dmxdev->mutex);
+		dmxdev->set_legacy_source = enable ? gtx_set_demux_source : NULL;
+		mutex_unlock(&dmxdev->mutex);
+	}
+}
+
 static void aml_dvb_dmx_release(struct aml_dvb *advb, struct aml_dmx *dmx)
 {
 	int i;
@@ -2521,6 +2570,8 @@ static int aml_dvb_probe(struct platform_device *pdev)
 	tsdemux_set_ops(NULL);
 #endif
 
+	gtx_enable_demux_source(advb, true);
+
 	return 0;
 
 error:
@@ -2554,6 +2605,7 @@ static int aml_dvb_remove(struct platform_device *pdev)
 
 	padapter = aml_dvb_get_adapter(advb->dev);
 
+	gtx_enable_demux_source(advb, false);
 	tsdemux_set_ops(NULL);
 
 	aml_unregist_dmx_class();
