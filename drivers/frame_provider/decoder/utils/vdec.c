@@ -28,6 +28,7 @@
 #include <linux/uaccess.h>
 #include <linux/semaphore.h>
 #include <linux/sched/rt.h>
+#include <linux/cpumask.h>
 #include <linux/interrupt.h>
 #include <linux/amlogic/media/utils/vformat.h>
 #include <linux/amlogic/iomap.h>
@@ -7702,6 +7703,12 @@ static int vdec_probe(struct platform_device *pdev)
 		pr_err("vdec interrupt request failed\n");
 		return r;
 	}
+
+	/* Keep the UHD decoder IRQ away from the SM1 transport FIFO on CPU 0. */
+	if (of_machine_is_compatible("gtmedia,gtx-combo") &&
+	    nr_cpu_ids > 2 && cpu_online(2) &&
+	    irq_set_affinity(vdec_core->isr_context[VDEC_IRQ_0].irq, cpumask_of(2)))
+		dev_warn(&pdev->dev, "could not move vdec-0 to CPU 2\n");
 
 	r = vdec_request_threaded_irq(VDEC_IRQ_1, NULL, NULL,
 		IRQF_ONESHOT, "vdec-1", NULL);
