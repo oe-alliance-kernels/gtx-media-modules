@@ -119,7 +119,24 @@ struct aml_filter {
 
 #define DSC_KEY_SIZE_MAX 16
 
+struct gtx_ca_file;
+
+struct gtx_ca_device {
+	struct dvb_device *dev;
+	struct aml_dvb *dvb;
+	int demux;
+};
+
+struct gtx_ca_file {
+	struct dvb_device *dev;
+	struct gtx_ca_device *ca;
+	u8 keys[DSC_COUNT][2][8];
+	u8 valid[DSC_COUNT];
+};
+
 struct aml_dsc_channel {
+	struct gtx_ca_file *owner;
+	int key_index;
 	int                  pid;
 	u8                   even[DSC_KEY_SIZE_MAX];
 	u8                   odd[DSC_KEY_SIZE_MAX];
@@ -134,6 +151,8 @@ struct aml_dsc_channel {
 };
 
 struct aml_dsc {
+	struct gtx_ca_file *ci_owner;
+	bool ca_managed;
 	/* Slot 0 content-control session, owned by the exclusive CA descriptor. */
 	struct mutex ci_mutex;
 	u8 ci_material[2][2][DSC_KEY_SIZE_MAX];
@@ -175,6 +194,8 @@ struct aml_dmxtimeout {
 
 struct aml_dmx {
 	struct dvb_demux     demux;
+	/* Active hardware TS feeds, protected by dvb->slock. */
+	unsigned long ca_feeds;
 	struct dmxdev        dmxdev;
 	int                  id;
 	struct dvb_demux     tap_demux;
@@ -306,6 +327,8 @@ struct aml_dvb {
 	struct aml_s2p       s2p[S2P_COUNT];
 	struct aml_dmx       dmx[DMX_DEV_COUNT];
 	struct aml_dsc       dsc[DSC_DEV_COUNT];
+	struct gtx_ca_device ca[DMX_DEV_COUNT];
+	struct mutex ca_mutex;
 	int async_fifo_total_count;
 	struct aml_asyncfifo asyncfifo[ASYNCFIFO_COUNT];
 	//struct dvb_adapter   dvb_adapter;
@@ -357,6 +380,11 @@ extern int dmx_get_ts_serial(enum aml_ts_source_t src);
 
 extern int dmx_get_sub_buffer(unsigned long *base, unsigned long *virt);
 extern int dmx_init_sub_buffer(struct aml_dmx *dmx, unsigned long base, unsigned long virt);
+
+/* Caller holds dvb->slock; no demux resets or sleeping operations. */
+int gtx_dsc_route_locked(struct aml_dsc *dsc, int demux);
+void gtx_ca_stop_feed(struct aml_dmx *dmx, struct dvb_demux_feed *feed);
+void gtx_ca_clear_demux(struct aml_dmx *dmx);
 
 /*AMLogic dsc interface*/
 extern int dsc_set_pid(struct aml_dsc_channel *ch, int pid);

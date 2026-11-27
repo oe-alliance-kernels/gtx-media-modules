@@ -2004,7 +2004,9 @@ int dsc_set_key(struct aml_dsc_channel *ch, int flags, enum ca_cw_type type,
 	switch (type) {
 	case CA_CW_DVB_CSA_EVEN:
 	case CA_CW_DVB_CSA_ODD:
-		aml_ci_plus_disable();
+		/* Bank 1 has its own CSA engine; bank 0 owns CI+. */
+		if (!ch->dsc->id)
+			aml_ci_plus_disable();
 		ret = dsc_set_csa_key(ch, flags, type, key);
 		if (ret != 0)
 			goto END;
@@ -2421,6 +2423,72 @@ static void aml_ci_plus_disable(void)
 	data = READ_MPEG_REG(STB_TOP_CONFIG);
 	WRITE_MPEG_REG(STB_TOP_CONFIG, data &
 			~((3 << CIPLUS_IN_SEL) | (7 << CIPLUS_OUT_SEL)));
+}
+
+/* Change only descrambler routing. Resetting the demux drops other feeds.
+ * The caller serializes channel ownership and registers with dvb->slock.
+ */
+int gtx_dsc_route_locked(struct aml_dsc *dsc, int demux)
+{
+	struct aml_dvb *dvb = dsc->dvb;
+	u32 old, value, mask, ctrl;
+	int previous = dsc->source, i;
+	int old_dst = dsc->dst;
+
+	if (demux < -1 || demux >= DMX_DEV_COUNT)
+		return -EINVAL;
+	if (disable_dsc && demux >= 0)
+		return -EOPNOTSUPP;
+	if (!dsc->id) {
+		mask = (3 << DES_INPUT_SEL) | BIT(ENABLE_DES_PL) |
+			BIT(ENABLE_DES_PL_CLK);
+		old = READ_MPEG_REG(STB_TOP_CONFIG);
+		value = old & ~mask;
+		if (demux >= 0)
+			value |= (demux << DES_INPUT_SEL) | BIT(ENABLE_DES_PL) |
+				 BIT(ENABLE_DES_PL_CLK);
+		WRITE_MPEG_REG(STB_TOP_CONFIG, value);
+		ctrl = READ_MPEG_REG(STB_TOP_CONFIG);
+	} else {
+		mask = 0x77f;
+		old = READ_MPEG_REG(COMM_DESC_2_CTL);
+		value = old & ~mask;
+		if (demux >= 0)
+			value |= (6 << 8) | BIT(6) | BIT(5) |
+				 (BIT(demux) << 2) | demux;
+		WRITE_MPEG_REG(COMM_DESC_2_CTL, value);
+		ctrl = READ_MPEG_REG(COMM_DESC_2_CTL);
+	}
+	if ((ctrl & mask) != (value & mask))
+		goto rollback;
+	dsc->source = demux < 0 ? -1 : AM_TS_SRC_DMX0 + demux;
+	dsc->dst = dsc->source;
+	/* Keep the other bank's FEC selection intact. */
+	set_fec_core_sel(dvb);
+	for (i = 0; i < DMX_DEV_COUNT; i++) {
+		bool enabled = dvb->dsc[0].dst == AM_TS_SRC_DMX0 + i ||
+			dvb->dsc[1].dst == AM_TS_SRC_DMX0 + i;
+
+		ctrl = DMX_READ_REG(i, FEC_INPUT_CONTROL);
+		if (!!(ctrl & BIT(FEC_CORE_SEL)) != enabled)
+			goto rollback;
+	}
+	if (demux < 0 && !dsc->id)
+		aml_ci_plus_disable();
+	pr_info("gtx-ca: demux=%d status=%s error=0\n",
+		demux < 0 ? previous - AM_TS_SRC_DMX0 : demux,
+		demux < 0 ? "released" : "routed");
+	return 0;
+
+rollback:
+	if (!dsc->id)
+		WRITE_MPEG_REG(STB_TOP_CONFIG, old);
+	else
+		WRITE_MPEG_REG(COMM_DESC_2_CTL, old);
+	dsc->source = previous;
+	dsc->dst = old_dst;
+	set_fec_core_sel(dvb);
+	return -EIO;
 }
 
 static int dsc_set_aes_des_sm4_key(struct aml_dsc_channel *ch, int flags,
@@ -5441,6 +5509,8 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 			}
 		}
 	}
+	if (!ret && dvbdmxfeed->type == DMX_TYPE_TS)
+		set_bit(dvbdmxfeed->index, &dmx->ca_feeds);
 	spin_unlock_irqrestore(&dvb->slock, flags);
 	if (mirror && ret)
 		gtx_tap_close(dmx, dvbdmxfeed);
@@ -5463,6 +5533,7 @@ int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed)
 	}
 
 	spin_lock_irqsave(&dvb->slock, flags);
+	gtx_ca_stop_feed(dmx, dvbdmxfeed);
 	if (dmx->tap_demux.feed && gtx_edvr_feed(dvbdmxfeed)) {
 		if (dmx->tap_feeds[dvbdmxfeed->index])
 			gtx_fifo_put(dmx);
@@ -5556,7 +5627,10 @@ static int aml_dmx_set_source(struct dmx_demux *demux, dmx_source_t src,
 
 	if (hw_src != dmx->source && idle_only && dmx->feed_count) {
 		ret = -EBUSY;
+	} else if (hw_src != dmx->source && dmx->ca_feeds) {
+		ret = -EBUSY;
 	} else if (hw_src != dmx->source) {
+		gtx_ca_clear_demux(dmx);
 		dmx->source = hw_src;
 		dmx_reset_dmx_hw_ex_unlock(dvb, dmx, 0);
 		sf_dmx_track_source(dmx);
@@ -5676,6 +5750,10 @@ int aml_dsc_hw_set_source(struct aml_dsc *dsc,
 
 	spin_lock_irqsave(&dvb->slock, flags);
 
+	if (dsc->ca_managed || dsc->ci_owner) {
+		spin_unlock_irqrestore(&dvb->slock, flags);
+		return -EBUSY;
+	}
 	hw_src = dsc->source;
 	hw_dst = dsc->dst;
 

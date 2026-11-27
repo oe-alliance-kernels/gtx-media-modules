@@ -230,6 +230,10 @@ static int aml_dvb_dmx_init(struct aml_dvb *advb, struct aml_dmx *dmx, int id)
 	char buf[32];
 	struct dvb_adapter *padapter = aml_dvb_get_adapter(advb->dev);
 
+	/* Feed callbacks cast the embedded DVB demux to struct aml_dmx. */
+	BUILD_BUG_ON(offsetof(struct aml_dmx, demux) != 0);
+	BUILD_BUG_ON(FILTER_COUNT > BITS_PER_LONG);
+
 	switch (id) {
 	case 0:
 		dmx->dmx_irq = INT_DEMUX;
@@ -386,12 +390,20 @@ EXPORT_SYMBOL(aml_get_dvb_adapter);
 
 static int dvb_dsc_open(struct inode *inode, struct file *file)
 {
+	struct gtx_ca_file *ctx;
 	int err;
 
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
 	err = dvb_generic_open(inode, file);
-	if (err < 0)
+	if (err < 0) {
+		kfree(ctx);
 		return err;
-
+	}
+	ctx->dev = file->private_data;
+	ctx->ca = ctx->dev->priv;
+	file->private_data = ctx;
 	return 0;
 }
 
@@ -415,6 +427,8 @@ static void dsc_channel_free(struct aml_dsc_channel *ch)
 	if (!ch->used)
 		return;
 
+	ch->owner = NULL;
+	ch->key_index = -1;
 	ch->used = 0;
 	dsc_set_pid(ch, 0x1fff);
 	dsc_release();
@@ -543,6 +557,8 @@ static int dsc_set_cw(struct aml_dsc *dsc, struct ca_descr_ex *d)
 	return 0;
 }
 
+#include "gtx_dvbapi.h"
+
 /* Enigma2 sends the negotiated CAM return-link material to the CA device
  * before it assigns the elementary-stream PIDs. Keep it per CA session and
  * use the SM1's existing CBC path for the selected hardware channels.
@@ -621,16 +637,18 @@ static int gtx_ci_pid(struct aml_dsc *dsc, const struct ca_pid *pid)
 
 	if (dsc->id || pid->pid >= 0x1fff || (!enable && pid->index != 0x80))
 		return -EINVAL;
+	spin_lock_irqsave(&dsc->dvb->slock, flags);
 	if (enable && !dsc->ci_route) {
-		if (dsc->source != -1 || dsc->dst != -1)
-			return -EBUSY;
-		ret = aml_dsc_hw_set_source(dsc, DMX_SOURCE_FRONT0_OFFSET,
-					   DMX_SOURCE_FRONT0_OFFSET);
+		if (dsc->source != -1 || dsc->dst != -1 ||
+		    dsc->dvb->dsc[1].dst == AM_TS_SRC_DMX0) {
+			ret = -EBUSY;
+			goto out;
+		}
+		ret = gtx_dsc_route_locked(dsc, 0);
 		if (ret)
-			return ret;
+			goto out;
 		dsc->ci_route = true;
 	}
-	spin_lock_irqsave(&dsc->dvb->slock, flags);
 	for (i = 0; i < DSC_COUNT; i++) {
 		struct aml_dsc_channel *ch = &dsc->channel[i];
 		if (!ch->used) {
@@ -662,127 +680,125 @@ static int gtx_ci_pid(struct aml_dsc *dsc, const struct ca_pid *pid)
 		}
 	}
 out:
-	spin_unlock_irqrestore(&dsc->dvb->slock, flags);
 	if (!dsc->ci_channels && dsc->ci_route) {
-		aml_dsc_hw_set_source(dsc, -1, -1);
-		dsc->ci_route = false;
+		int err = gtx_dsc_route_locked(dsc, -1);
+
+		if (!err)
+			dsc->ci_route = false;
+		if (!ret)
+			ret = err;
 	}
+	spin_unlock_irqrestore(&dsc->dvb->slock, flags);
 	return ret;
 }
 
-static int dvb_dsc_do_ioctl(struct file *file, unsigned int cmd,
-			  void *parg)
+static int dvb_dsc_do_ioctl(struct file *file, unsigned int cmd, void *parg)
 {
-	struct dvb_device *dvbdev = file->private_data;
-	struct aml_dsc *dsc = dvbdev->priv;
-	struct aml_dvb *dvb = dsc->dvb;
-	struct aml_dsc_channel *ch;
-	int ret = 0;
+	struct gtx_ca_file *ctx = file->private_data;
+	struct aml_dvb *dvb = ctx->ca->dvb;
+	struct aml_dsc *dsc = &dvb->dsc[0];
 	unsigned long flags;
+	bool ci = cmd == GTX_CA_SET_DATA;
+	int ret = 0;
 
-	if (cmd == GTX_CA_SET_DATA)
-		return gtx_ci_material(dsc, parg);
 #ifdef CONFIG_COMPAT
-	if (cmd == GTX_CA_SET_DATA32) {
-		const struct gtx_ca_data32 *in = parg;
-		struct gtx_ca_data data = { in->index, in->parity, in->type,
-					    in->length, compat_ptr(in->data) };
-		return gtx_ci_material(dsc, &data);
-	}
+	ci |= cmd == GTX_CA_SET_DATA32;
 #endif
-	if (cmd == CA_SET_PID && (((struct ca_pid *)parg)->index == 0xa0 ||
-				  ((struct ca_pid *)parg)->index == 0x80))
-		return gtx_ci_pid(dsc, parg);
-	if (cmd == CA_RESET && dsc->ci_route) {
-		aml_dsc_hw_set_source(dsc, -1, -1);
-		dsc->ci_route = false;
-	}
-	spin_lock_irqsave(&dvb->slock, flags);
+	if (cmd == CA_SET_PID) {
+		const struct ca_pid *pid = parg;
 
+		ci |= pid->index == 0xa0 || pid->index == 0x80;
+	}
+	if (ci) {
+		bool claimed;
+
+		spin_lock_irqsave(&dvb->slock, flags);
+		/* CI+ uses the existing slot-0 return path. A different open of
+		 * ca0 may concurrently own CSA channels on bank 1.
+		 */
+		claimed = !dsc->ci_owner;
+		if (ctx->ca->demux || (dsc->ci_owner && dsc->ci_owner != ctx) ||
+		    gtx_ca_has_channels(ctx) || dsc->ca_managed)
+			ret = -EBUSY;
+		else
+			dsc->ci_owner = ctx;
+		spin_unlock_irqrestore(&dvb->slock, flags);
+		if (ret)
+			return ret;
+		if (cmd == GTX_CA_SET_DATA)
+			ret = gtx_ci_material(dsc, parg);
+#ifdef CONFIG_COMPAT
+		else if (cmd == GTX_CA_SET_DATA32) {
+			const struct gtx_ca_data32 *in = parg;
+			struct gtx_ca_data data = { in->index, in->parity, in->type,
+						    in->length, compat_ptr(in->data) };
+
+			ret = gtx_ci_material(dsc, &data);
+		}
+#endif
+		else
+			ret = gtx_ci_pid(dsc, parg);
+		if (ret && claimed) {
+			spin_lock_irqsave(&dvb->slock, flags);
+			gtx_ca_reset(ctx);
+			spin_unlock_irqrestore(&dvb->slock, flags);
+		}
+		return ret;
+	}
+
+	spin_lock_irqsave(&dvb->slock, flags);
 	switch (cmd) {
 	case CA_RESET:
-		dsc_reset(dsc);
+		ret = gtx_ca_reset(ctx);
 		break;
 	case CA_GET_CAP: {
 		struct ca_caps *cap = parg;
 
-		cap->slot_num   = 1;
-		cap->slot_type  = CA_DESCR;
-		cap->descr_num  = DSC_COUNT;
-		cap->descr_type = 0;
+		*cap = (struct ca_caps) { .slot_num = 1, .slot_type = CA_DESCR,
+			.descr_num = DSC_COUNT, .descr_type = CA_ECD };
 		break;
 	}
 	case CA_GET_SLOT_INFO: {
 		struct ca_slot_info *slot = parg;
 
-		slot->num   = 1;
-		slot->type  = CA_DESCR;
-		slot->flags = 0;
+		*slot = (struct ca_slot_info) { .num = 1, .type = CA_DESCR };
 		break;
 	}
 	case CA_GET_DESCR_INFO: {
 		struct ca_descr_info *descr = parg;
 
-		descr->num  = DSC_COUNT;
-		descr->type = 0;
+		*descr = (struct ca_descr_info) { .num = DSC_COUNT, .type = CA_ECD };
 		break;
 	}
-	case CA_SET_DESCR: {
-		struct ca_descr    *d = parg;
-		struct ca_descr_ex  dex;
-
-		dex.index = d->index;
-		dex.type  = d->parity ? CA_CW_DVB_CSA_ODD : CA_CW_DVB_CSA_EVEN;
-		dex.mode = -1;
-		dex.flags = 0;
-		memcpy(dex.cw, d->cw, sizeof(d->cw));
-
-		ret = dsc_set_cw(dsc, &dex);
+	case CA_SET_DESCR:
+		ret = dsc->ci_owner == ctx ? -EBUSY : gtx_ca_descr(ctx, parg);
 		break;
-	}
-	case CA_SET_PID: {
-		struct ca_pid *pi = parg;
-		int i;
-
-		if (pi->index == -1) {
-			for (i = 0; i < DSC_COUNT; i++) {
-				ch = &dsc->channel[i];
-
-				if (ch->used && (ch->pid == pi->pid)) {
-					dsc_channel_free(ch);
-					break;
-				}
-			}
-		} else if ((pi->index >= 0) && (pi->index < DSC_COUNT)) {
-			ch = &dsc->channel[pi->index];
-
-			if (pi->pid < 0x1fff) {
-				if (!ch->used) {
-					dsc_channel_alloc(dsc,
-					pi->index, pi->pid);
-				}
-			} else {
-				if (ch->used)
-					dsc_channel_free(ch);
-			}
-		} else {
-			ret = -EINVAL;
-		}
+	case CA_SET_PID:
+		ret = dsc->ci_owner == ctx ? -EBUSY : gtx_ca_pid(ctx, parg);
 		break;
-	}
 	case CA_SET_DESCR_EX: {
-		struct ca_descr_ex *d = parg;
+		const struct ca_descr_ex *in = parg;
+		struct ca_descr descr = { .index = in->index,
+			.parity = in->type == CA_CW_DVB_CSA_ODD };
 
-		ret = dsc_set_cw(dsc, d);
+		/* Extended algorithms require a different bank-wide mode. Do not
+		 * silently switch a bank that belongs to another open/session.
+		 */
+		if ((in->type != CA_CW_DVB_CSA_EVEN &&
+		     in->type != CA_CW_DVB_CSA_ODD) || in->flags || in->mode != -1) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		memcpy(descr.cw, in->cw, sizeof(descr.cw));
+		ret = dsc->ci_owner == ctx ? -EBUSY : gtx_ca_descr(ctx, &descr);
+		memzero_explicit(&descr, sizeof(descr));
 		break;
 	}
 	default:
-		ret = -EINVAL;
+		ret = -ENOTTY;
 		break;
 	}
-
 	spin_unlock_irqrestore(&dvb->slock, flags);
-
 	return ret;
 }
 
@@ -795,6 +811,16 @@ static int dvb_dsc_usercopy(struct file *file,
 	void    *mbuf = NULL;
 	void    *parg = NULL;
 	int     err  = -EINVAL;
+	bool known = cmd == CA_RESET || cmd == CA_GET_CAP ||
+		cmd == CA_GET_SLOT_INFO || cmd == CA_GET_DESCR_INFO ||
+		cmd == CA_SET_PID || cmd == CA_SET_DESCR ||
+		cmd == CA_SET_DESCR_EX || cmd == GTX_CA_SET_DATA;
+
+#ifdef CONFIG_COMPAT
+	known |= cmd == GTX_CA_SET_DATA32;
+#endif
+	if (!known)
+		return -ENOTTY;
 
 	/*  Copy arguments into temp kernel buffer  */
 	switch (_IOC_DIR(cmd)) {
@@ -842,42 +868,45 @@ static int dvb_dsc_usercopy(struct file *file,
 	}
 
 out:
-	kfree(mbuf);
+	memzero_explicit(sbuf, sizeof(sbuf));
+	kfree_sensitive(mbuf);
 	return err;
 }
 
 static long dvb_dsc_ioctl(struct file *file, unsigned int cmd,
 			  unsigned long arg)
 {
-	struct aml_dsc *dsc = ((struct dvb_device *)file->private_data)->priv;
+	struct gtx_ca_file *ctx = file->private_data;
+	struct aml_dvb *dvb = ctx->ca->dvb;
 	long ret;
 
-	mutex_lock(&dsc->ci_mutex);
+	mutex_lock(&dvb->ca_mutex);
 	ret = dvb_dsc_usercopy(file, cmd, arg, dvb_dsc_do_ioctl);
-	mutex_unlock(&dsc->ci_mutex);
+	mutex_unlock(&dvb->ca_mutex);
+	if (ret < 0)
+		pr_warn_ratelimited("gtx-ca: demux=%d status=failed error=%ld\n",
+				    ctx->ca->demux, ret);
 	return ret;
 }
 
 static int dvb_dsc_release(struct inode *inode, struct file *file)
 {
-	struct dvb_device *dvbdev = file->private_data;
-	struct aml_dsc *dsc = dvbdev->priv;
-	struct aml_dvb *dvb = dsc->dvb;
+	struct gtx_ca_file *ctx = file->private_data;
+	struct aml_dvb *dvb = ctx->ca->dvb;
 	unsigned long flags;
+	int ret;
 
-	if (dsc->ci_route) {
-		aml_dsc_hw_set_source(dsc, -1, -1);
-		dsc->ci_route = false;
-	}
+	mutex_lock(&dvb->ca_mutex);
 	spin_lock_irqsave(&dvb->slock, flags);
-
-	dsc_reset(dsc);
-
+	ret = gtx_ca_reset(ctx);
 	spin_unlock_irqrestore(&dvb->slock, flags);
-
-	dvb_generic_release(inode, file);
-
-	return 0;
+	mutex_unlock(&dvb->ca_mutex);
+	if (ret)
+		pr_warn_ratelimited("gtx-ca: demux=%d status=release-failed error=%d\n",
+				    ctx->ca->demux, ret);
+	file->private_data = ctx->dev;
+	kfree_sensitive(ctx);
+	return dvb_generic_release(inode, file);
 }
 
 #ifdef CONFIG_COMPAT
@@ -908,9 +937,9 @@ static const struct file_operations dvb_dsc_fops = {
 
 static struct dvb_device dvbdev_dsc = {
 	.priv = NULL,
-	.users = 1,
-	.readers = 1,
-	.writers = 1,
+	.users = 32,
+	.readers = 32,
+	.writers = 32,
 	.fops = &dvb_dsc_fops,
 };
 
@@ -964,7 +993,6 @@ static int aml_dvb_dsc_init(struct aml_dvb *advb,
 				  struct aml_dsc *dsc, int id)
 {
 	int i;
-	struct dvb_adapter *padapter = aml_dvb_get_adapter(advb->dev);
 
 	for (i = 0; i < DSC_COUNT; i++) {
 		dsc->channel[i].id    = i;
@@ -979,19 +1007,8 @@ static int aml_dvb_dsc_init(struct aml_dvb *advb,
 	dsc->source = -1;
 	dsc->dst = -1;
 
-	/*Register descrambler device */
-	return dvb_register_device(padapter, &dsc->dev,
-				  &dvbdev_dsc, dsc, DVB_DEVICE_CA, 0);
+	return 0;
 }
-static void aml_dvb_dsc_release(struct aml_dvb *advb,
-				      struct aml_dsc *dsc)
-{
-	if (dsc->dev)
-		dvb_unregister_device(dsc->dev);
-	dsc->dev = NULL;
-}
-
-
 /*Show the STB input source*/
 static ssize_t source_show(struct class *class,
 			       struct class_attribute *attr, char *buf)
@@ -1203,6 +1220,7 @@ static ssize_t dsc##i##_source_store(struct class *class,  \
 		struct class_attribute *attr, const char *buf, size_t size)\
 {\
 	dmx_source_t src = -1, dst = -1;\
+	int ret;\
 	\
 	if (!strncmp("dmx0", buf, 4)) {\
 		src = DMX_SOURCE_FRONT0 + 100;\
@@ -1222,8 +1240,8 @@ static ssize_t dsc##i##_source_store(struct class *class,  \
 	} \
 	else \
 		dst = src; \
-	aml_dsc_hw_set_source(&aml_dvb_device.dsc[i], src, dst);\
-	return size;\
+	ret = aml_dsc_hw_set_source(&aml_dvb_device.dsc[i], src, dst);\
+	return ret ? ret : size;\
 }
 
 /*Show free descramblers count*/
@@ -2543,6 +2561,7 @@ static int aml_dvb_probe(struct platform_device *pdev)
 	memset(advb, 0, sizeof(aml_dvb_device));
 
 	spin_lock_init(&advb->slock);
+	mutex_init(&advb->ca_mutex);
 
 	advb->dev = &pdev->dev;
 	advb->pdev = pdev;
@@ -2712,6 +2731,18 @@ static int aml_dvb_probe(struct platform_device *pdev)
 			goto error;
 	}
 
+	/* Enigma2's CA mask names demuxes, not physical descrambler banks. */
+	for (i = 0; i < DMX_DEV_COUNT; i++) {
+		struct gtx_ca_device *ca = &advb->ca[i];
+
+		ca->dvb = advb;
+		ca->demux = i;
+		ret = dvb_register_device(padapter, &ca->dev, &dvbdev_dsc,
+					  ca, DVB_DEVICE_CA, 0);
+		if (ret < 0)
+			goto error;
+	}
+
 	/*Init the async fifos */
 	for (i = 0; i < advb->async_fifo_total_count; i++) {
 		ret = aml_dvb_asyncfifo_init(advb, &advb->asyncfifo[i], i);
@@ -2759,9 +2790,10 @@ error:
 			aml_dvb_dmx_release(advb, &advb->dmx[i]);
 	}
 
-	for (i = 0; i < DSC_DEV_COUNT; i++) {
-		if (advb->dsc[i].id != -1)
-			aml_dvb_dsc_release(advb, &advb->dsc[i]);
+	for (i = 0; i < DMX_DEV_COUNT; i++) {
+		if (advb->ca[i].dev)
+			dvb_unregister_device(advb->ca[i].dev);
+		advb->ca[i].dev = NULL;
 	}
 
 	aml_dvb_put_adapter(padapter);
@@ -2796,9 +2828,10 @@ static int aml_dvb_remove(struct platform_device *pdev)
 			aml_dvb_dmx_release(advb, &advb->dmx[i]);
 	}
 
-	for (i = 0; i < DSC_DEV_COUNT; i++) {
-		if (advb->dsc[i].id != -1)
-			aml_dvb_dsc_release(advb, &advb->dsc[i]);
+	for (i = 0; i < DMX_DEV_COUNT; i++) {
+		if (advb->ca[i].dev)
+			dvb_unregister_device(advb->ca[i].dev);
+		advb->ca[i].dev = NULL;
 	}
 	aml_dvb_put_adapter(padapter);
 
