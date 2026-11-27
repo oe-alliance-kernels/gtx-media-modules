@@ -782,7 +782,9 @@ static int aml_dvb_asyncfifo_init(struct aml_dvb *advb,
 	asyncfifo->dvb = advb;
 	asyncfifo->id = id;
 	asyncfifo->init = 0;
-	asyncfifo->flush_size = 256 * 1024;
+	/* Keep eight service intervals in the GTX 512 KiB transport ring. */
+	asyncfifo->flush_size = of_machine_is_compatible("gtmedia,gtx-combo") ?
+				64 * 1024 : 256 * 1024;
 	asyncfifo->secure_enable = 0;
 	asyncfifo->blk.addr = 0;
 	asyncfifo->blk.len = 0;
