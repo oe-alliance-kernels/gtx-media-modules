@@ -254,6 +254,7 @@ struct aml_asyncfifo {
 	int	buf_len;
 	int	buf_toggle;
 	int buf_read;
+	bool use_dma_cursor;
 	int flush_size;
 	int secure_enable;
 	struct tasklet_struct     asyncfifo_tasklet;

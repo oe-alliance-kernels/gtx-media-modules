@@ -1690,6 +1690,21 @@ static void dvr_irq_bh_handler(unsigned long arg)
 			total = afifo->buf_len / afifo->flush_size;
 			factor = dmx_get_order(total);
 			size = afifo->buf_len >> factor;
+			if (afifo->use_dma_cursor && !(afifo->secure_enable && afifo->blk.addr)) {
+				u32 base = virt_to_phys((void *)afifo->pages);
+				u32 offset = READ_ASYNC_FIFO_REG(afifo->id, REG0) - base;
+
+				/* REG0 reads back the live DMA destination. Leave the last
+				 * 128-byte flush burst with the writer, including at wrap.
+				 * At startup there is no previous lap to deliver.
+				 */
+				if (offset > afifo->buf_len)
+					goto out;
+				if (offset < 128)
+					afifo->buf_toggle = afifo->buf_read ? total - 1 : 0;
+				else
+					afifo->buf_toggle = (offset - 128) / size;
+			}
 
 			if (sf->user && (sf->afifo == afifo))
 				issf = 1;
@@ -1710,6 +1725,7 @@ static void dvr_irq_bh_handler(unsigned long arg)
 
 		}
 	}
+out:
 	if (dvb)
 		spin_unlock_irqrestore(&dvb->slock, flags);
 	last_afifo_time = jiffies;
@@ -1718,10 +1734,12 @@ static void dvr_irq_bh_handler(unsigned long arg)
 static irqreturn_t dvr_irq_handler(int irq_number, void *para)
 {
 	struct aml_asyncfifo *afifo = (struct aml_asyncfifo *)para;
-	int factor = dmx_get_order(afifo->buf_len / afifo->flush_size);
+	if (!afifo->use_dma_cursor || (afifo->secure_enable && afifo->blk.addr)) {
+		int factor = dmx_get_order(afifo->buf_len / afifo->flush_size);
 
-	afifo->buf_toggle++;
-	afifo->buf_toggle %= (1 << factor);
+		afifo->buf_toggle++;
+		afifo->buf_toggle %= (1 << factor);
+	}
 	tasklet_schedule(&afifo->asyncfifo_tasklet);
 	return IRQ_HANDLED;
 }
