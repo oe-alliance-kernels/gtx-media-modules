@@ -1478,7 +1478,7 @@ static int gtx_release_section(struct dmx_demux *demux, struct dmx_section_feed 
 static bool gtx_edvr_feed(struct dvb_demux_feed *feed)
 {
 	return feed->type == DMX_TYPE_TS && feed->pes_type == DMX_PES_OTHER &&
-		feed->ts_type == (TS_PACKET | TS_DEMUX);
+		(feed->ts_type & ~TS_PAYLOAD_ONLY) == (TS_PACKET | TS_DEMUX);
 }
 
 static int gtx_forward_ts(const u8 *a, size_t alen, const u8 *b, size_t blen,
@@ -1521,7 +1521,7 @@ static int gtx_tap_open(struct aml_dmx *dmx, struct dvb_demux_feed *feed)
 	if (ret < 0)
 		return ret;
 	tap->priv = feed;
-	ret = tap->set(tap, feed->pid, feed->ts_type & (TS_PACKET | TS_DEMUX),
+	ret = tap->set(tap, feed->pid, feed->ts_type & (TS_PACKET | TS_DEMUX | TS_PAYLOAD_ONLY),
 		       DMX_PES_OTHER, 0);
 	if (!ret)
 		ret = tap->start_filtering(tap);
