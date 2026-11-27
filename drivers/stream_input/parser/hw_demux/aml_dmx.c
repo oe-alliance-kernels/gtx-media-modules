@@ -5367,12 +5367,21 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 	bool mirror = dmx->tap_demux.feed && (selective || DVR_FEED(dvbdmxfeed));
 	bool primary_pcr = dmx->tap_demux.feed && dvbdmxfeed->type == DMX_TYPE_TS &&
 		dvbdmxfeed->pes_type == DMX_PES_PCR0 && (dvbdmxfeed->ts_type & TS_DECODER);
-	int divider = primary_pcr ? gtx_pcr_clock_divider() : 0;
+	int divider = 0;
 	unsigned long flags;
 	int ret = 0;
 
-	if (divider < 0)
-		return divider;
+	/* dvr writes feed this demux directly through dvbdmx_write(). */
+	if (dmx->tap_demux.feed && dmx->demux.dmx.frontend == &dmx->mem_fe) {
+		dvbdmxfeed->priv = &dmx->mem_fe;
+		return 0;
+	}
+
+	if (primary_pcr) {
+		divider = gtx_pcr_clock_divider();
+		if (divider < 0)
+			return divider;
+	}
 
 	if (mirror) {
 		ret = gtx_tap_open(dmx, dvbdmxfeed);
@@ -5405,6 +5414,12 @@ int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed)
 	struct aml_dmx *dmx = (struct aml_dmx *)dvbdmxfeed->demux;
 	struct aml_dvb *dvb = dmx->demux.priv;
 	unsigned long flags;
+
+	/* dvr may already have restored the previous frontend on close. */
+	if (dvbdmxfeed->priv == &dmx->mem_fe) {
+		dvbdmxfeed->priv = NULL;
+		return 0;
+	}
 
 	spin_lock_irqsave(&dvb->slock, flags);
 	if (dmx->tap_demux.feed && gtx_edvr_feed(dvbdmxfeed)) {
