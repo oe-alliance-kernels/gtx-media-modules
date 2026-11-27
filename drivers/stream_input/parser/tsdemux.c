@@ -17,6 +17,8 @@
  *
  * Description:
  */
+#include "gtx_pcr.h"
+#include <linux/of.h>
 #include <linux/kernel.h>
 #include <linux/types.h>
 #include <linux/errno.h>
@@ -1567,10 +1569,61 @@ void tsdemux_set_demux(int dev)
 	}
 }
 
+/* The standalone DVB decoder owns a hardware PCR slot without opening
+ * the legacy multiplexed parser. tsync must read that same demux. */
+static int gtx_pcr_demux = -1;
+static u32 gtx_first_pcr;
+
+int gtx_pcr_clock_divider(void)
+{
+	struct device_node *node;
+	struct clk *clk;
+	unsigned long divider;
+
+	node = of_find_node_by_name(NULL, "vcodec_dos_dev");
+	if (!node)
+		return -ENODEV;
+	clk = of_clk_get_by_name(node, "clk_81");
+	of_node_put(node);
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	divider = clk_get_rate(clk) / 90000;
+	clk_put(clk);
+	return divider && divider < BIT(PCR_EN) ? (int)divider : -ERANGE;
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_clock_divider);
+
+void gtx_pcr_select(int demux)
+{
+	WRITE_ONCE(gtx_first_pcr, 0);
+	WRITE_ONCE(gtx_pcr_demux, demux);
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_select);
+
+void gtx_pcr_release(int demux)
+{
+	cmpxchg(&gtx_pcr_demux, demux, -1);
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_release);
+
+static u32 gtx_read_pcr(int demux)
+{
+	switch (demux) {
+	case 0: return READ_DEMUX_REG(PCR_DEMUX);
+	case 1: return READ_DEMUX_REG(PCR_DEMUX_2);
+	case 2: return READ_DEMUX_REG(PCR_DEMUX_3);
+	default: return 0;
+	}
+}
+
 int tsdemux_get_pcr(int demux_device_index, int index, u64 *pcr)
 {
 	u64 pcr_tmp;
 
+	if (!pcrscr_valid && READ_ONCE(gtx_pcr_demux) == demux_device_index) {
+		*pcr = gtx_read_pcr(demux_device_index);
+		return *pcr ? 0 : -ENODATA;
+	}
 	if (pcrscr_valid == 0) {
 		return -1;
 	}
@@ -1603,8 +1656,12 @@ u32 tsdemux_pcrscr_get(void)
 {
 	u32 pcr = 0;
 
-	if (pcrscr_valid == 0)
-		return 0;
+	if (!pcrscr_valid) {
+		pcr = gtx_read_pcr(READ_ONCE(gtx_pcr_demux));
+		if (pcr)
+			cmpxchg(&gtx_first_pcr, 0, pcr);
+		return pcr;
+	}
 
 	if (READ_DEMUX_REG(TS_HIU_CTL_2) & 0x80)
 		pcr = READ_DEMUX_REG(PCR_DEMUX_2);
@@ -1619,8 +1676,12 @@ u32 tsdemux_pcrscr_get(void)
 
 u32 tsdemux_first_pcrscr_get(void)
 {
-	if (pcrscr_valid == 0)
-		return 0;
+	if (!pcrscr_valid) {
+		if (READ_ONCE(gtx_pcr_demux) < 0)
+			return 0;
+		tsdemux_pcrscr_get();
+		return READ_ONCE(gtx_first_pcr);
+	}
 
 	if (first_pcr == 0) {
 		u32 pcr;
@@ -1638,7 +1699,7 @@ u32 tsdemux_first_pcrscr_get(void)
 
 u8 tsdemux_pcrscr_valid(void)
 {
-	return pcrscr_valid;
+	return pcrscr_valid || gtx_read_pcr(READ_ONCE(gtx_pcr_demux)) != 0;
 }
 
 u8 tsdemux_pcraudio_valid(void)

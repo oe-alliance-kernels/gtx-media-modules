@@ -46,6 +46,7 @@
 #include "c_stb_define.h"
 #include "c_stb_regs_define.h"
 #include "aml_dvb.h"
+#include "../gtx_pcr.h"
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
 #include "linux/dvb/aml_dmx_ext.h"
 #endif
@@ -5364,8 +5365,14 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 	struct aml_dvb *dvb = dmx->demux.priv;
 	bool selective = dmx->tap_demux.feed && gtx_edvr_feed(dvbdmxfeed);
 	bool mirror = dmx->tap_demux.feed && (selective || DVR_FEED(dvbdmxfeed));
+	bool primary_pcr = dmx->tap_demux.feed && dvbdmxfeed->type == DMX_TYPE_TS &&
+		dvbdmxfeed->pes_type == DMX_PES_PCR0 && (dvbdmxfeed->ts_type & TS_DECODER);
+	int divider = primary_pcr ? gtx_pcr_clock_divider() : 0;
 	unsigned long flags;
 	int ret = 0;
+
+	if (divider < 0)
+		return divider;
 
 	if (mirror) {
 		ret = gtx_tap_open(dmx, dvbdmxfeed);
@@ -5377,6 +5384,15 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 		ret = gtx_fifo_get(dmx);
 	} else {
 		ret = dmx_add_feed(dmx, dvbdmxfeed);
+		if (!ret && primary_pcr) {
+			int channel = dmx_get_chan(dmx, dvbdmxfeed->pid);
+
+			if (channel >= 0 && channel < SYS_CHAN_COUNT) {
+				DMX_WRITE_REG(dmx->id, ASSIGN_PID_NUMBER, channel);
+				DMX_WRITE_REG(dmx->id, PCR90K_CTL, BIT(12) | divider);
+				gtx_pcr_select(dmx->id);
+			}
+		}
 	}
 	spin_unlock_irqrestore(&dvb->slock, flags);
 	if (mirror && ret)
@@ -5395,6 +5411,11 @@ int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed)
 		if (dmx->tap_feeds[dvbdmxfeed->index])
 			gtx_fifo_put(dmx);
 	} else {
+		if (dmx->tap_demux.feed && dvbdmxfeed->type == DMX_TYPE_TS &&
+		    dvbdmxfeed->pes_type == DMX_PES_PCR0 && (dvbdmxfeed->ts_type & TS_DECODER)) {
+			gtx_pcr_release(dmx->id);
+			DMX_WRITE_REG(dmx->id, PCR90K_CTL, 0);
+		}
 		dmx_remove_feed(dmx, dvbdmxfeed);
 	}
 	spin_unlock_irqrestore(&dvb->slock, flags);
