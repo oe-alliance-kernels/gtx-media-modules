@@ -1811,6 +1811,24 @@ void tsdemux_pcr_set(unsigned int pcr)
 	}
 }
 
+/* PCR polling can run without an amstream audio or legacy video FIFO.
+ * Querying an idle FIFO can touch registers in a powered-down decoder. */
+static u32 tsdemux_tsync_buf_level(struct stream_buf_s *buf)
+{
+	if (!buf || !(READ_ONCE(buf->flag) & BUF_FLAG_IN_USE))
+		return 0;
+
+	return stbuf_level(buf);
+}
+
+static u32 tsdemux_tsync_buf_space(struct stream_buf_s *buf)
+{
+	if (!buf || !(READ_ONCE(buf->flag) & BUF_FLAG_IN_USE))
+		return 0;
+
+	return stbuf_space(buf);
+}
+
 void tsdemux_tsync_func_init(void)
 {
 	register_tsync_callbackfunc(
@@ -1826,9 +1844,9 @@ void tsdemux_tsync_func_init(void)
 	register_tsync_callbackfunc(
 		TSYNC_BUF_BY_BYTE, (void *)(get_buf_by_type));
 	register_tsync_callbackfunc(
-		TSYNC_STBUF_LEVEL, (void *)(stbuf_level));
+		TSYNC_STBUF_LEVEL, (void *)(tsdemux_tsync_buf_level));
 	register_tsync_callbackfunc(
-		TSYNC_STBUF_SPACE, (void *)(stbuf_space));
+		TSYNC_STBUF_SPACE, (void *)(tsdemux_tsync_buf_space));
 	register_tsync_callbackfunc(
 		TSYNC_STBUF_SIZE, (void *)(stbuf_size));
 }
