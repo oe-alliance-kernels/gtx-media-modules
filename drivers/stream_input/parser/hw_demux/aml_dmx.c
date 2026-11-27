@@ -5495,6 +5495,13 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 			return ret;
 	}
 	spin_lock_irqsave(&dvb->slock, flags);
+	ret = gtx_ca_prepare_feed(dmx, dvbdmxfeed->pid);
+	if (ret) {
+		spin_unlock_irqrestore(&dvb->slock, flags);
+		if (mirror)
+			gtx_tap_close(dmx, dvbdmxfeed);
+		return ret;
+	}
 	if (selective) {
 		ret = gtx_fifo_get(dmx);
 	} else {
@@ -5511,6 +5518,8 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 	}
 	if (!ret && dvbdmxfeed->type == DMX_TYPE_TS)
 		set_bit(dvbdmxfeed->index, &dmx->ca_feeds);
+	if (!ret && dvbdmxfeed->type == DMX_TYPE_SEC)
+		set_bit(dvbdmxfeed->index, &dmx->ca_sections);
 	spin_unlock_irqrestore(&dvb->slock, flags);
 	if (mirror && ret)
 		gtx_tap_close(dmx, dvbdmxfeed);

@@ -150,7 +150,15 @@ struct aml_dsc_channel {
 	int                  mode;
 };
 
+/* An announced elementary stream without a current demux consumer. */
+struct gtx_waiting_pid {
+	struct gtx_ca_file *owner;
+	int pid;
+	int key_index;
+};
+
 struct aml_dsc {
+	struct gtx_waiting_pid waiting[FILTER_COUNT];
 	struct gtx_ca_file *ci_owner;
 	bool ca_managed;
 	/* Slot 0 content-control session, owned by the exclusive CA descriptor. */
@@ -196,6 +204,7 @@ struct aml_dmx {
 	struct dvb_demux     demux;
 	/* Active hardware TS feeds, protected by dvb->slock. */
 	unsigned long ca_feeds;
+	unsigned long ca_sections;
 	struct dmxdev        dmxdev;
 	int                  id;
 	struct dvb_demux     tap_demux;
@@ -383,6 +392,7 @@ extern int dmx_init_sub_buffer(struct aml_dmx *dmx, unsigned long base, unsigned
 
 /* Caller holds dvb->slock; no demux resets or sleeping operations. */
 int gtx_dsc_route_locked(struct aml_dsc *dsc, int demux);
+int gtx_ca_prepare_feed(struct aml_dmx *dmx, int pid);
 void gtx_ca_stop_feed(struct aml_dmx *dmx, struct dvb_demux_feed *feed);
 void gtx_ca_clear_demux(struct aml_dmx *dmx);
 

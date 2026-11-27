@@ -4,15 +4,67 @@
  * caN is the Enigma2 CA demux N; physical banks are allocated independently.
  */
 
+static bool gtx_ca_pid_running(struct aml_dmx *dmx, int pid)
+{
+	unsigned long feeds = dmx->ca_feeds | dmx->ca_sections;
+	int i;
+
+	for_each_set_bit(i, &feeds, dmx->demux.feednum)
+		if (dmx->demux.feed[i].pid == pid ||
+		    dmx->demux.feed[i].pid == 0x2000)
+			return true;
+	return false;
+}
+
+static void gtx_ca_forget_unused(struct aml_dsc *dsc, struct gtx_ca_file *ctx,
+				 int index)
+{
+	int i;
+
+	for (i = 0; i < DSC_COUNT; i++)
+		if (dsc->channel[i].owner == ctx &&
+		    dsc->channel[i].key_index == index)
+			return;
+	for (i = 0; i < FILTER_COUNT; i++)
+		if (dsc->waiting[i].owner == ctx &&
+		    dsc->waiting[i].key_index == index)
+			return;
+	memzero_explicit(ctx->keys[index], sizeof(ctx->keys[index]));
+	ctx->valid[index] = 0;
+}
+
+/* A NULL owner selects all owners on this bank during a demux source change. */
+static void gtx_ca_remove_waiting(struct aml_dsc *dsc, struct gtx_ca_file *ctx,
+				  int pid, int index)
+{
+	int i;
+
+	for (i = 0; i < FILTER_COUNT; i++) {
+		struct gtx_waiting_pid *w = &dsc->waiting[i];
+		struct gtx_ca_file *owner = w->owner;
+		int group = w->key_index;
+
+		if (!owner || (ctx && ctx != owner) ||
+		    (pid >= 0 && pid != w->pid) || (index >= 0 && index != group))
+			continue;
+		w->owner = NULL;
+		gtx_ca_forget_unused(dsc, owner, group);
+	}
+}
+
 static bool gtx_ca_has_channels(struct gtx_ca_file *ctx)
 {
 	struct aml_dvb *dvb = ctx->ca->dvb;
 	int b, i;
 
-	for (b = 0; b < DSC_DEV_COUNT; b++)
+	for (b = 0; b < DSC_DEV_COUNT; b++) {
 		for (i = 0; i < DSC_COUNT; i++)
 			if (dvb->dsc[b].channel[i].owner == ctx)
 				return true;
+		for (i = 0; i < FILTER_COUNT; i++)
+			if (dvb->dsc[b].waiting[i].owner == ctx)
+				return true;
+	}
 	return false;
 }
 
@@ -20,7 +72,7 @@ static void gtx_ca_drop_channel(struct aml_dsc_channel *ch)
 {
 	struct gtx_ca_file *ctx = ch->owner;
 	struct aml_dsc *dsc = ch->dsc;
-	int index = ch->key_index, i;
+	int index = ch->key_index;
 	struct ca_descr_ex clear = { .index = ch->id, .mode = -1 };
 
 	/* Disable the PID before erasing both hardware parity slots. */
@@ -31,12 +83,7 @@ static void gtx_ca_drop_channel(struct aml_dsc_channel *ch)
 	dsc_set_cw(dsc, &clear);
 	memzero_explicit(&clear, sizeof(clear));
 	dsc_channel_free(ch);
-	for (i = 0; i < DSC_COUNT; i++)
-		if (dsc->channel[i].owner == ctx &&
-		    dsc->channel[i].key_index == index)
-			return;
-	memzero_explicit(ctx->keys[index], sizeof(ctx->keys[index]));
-	ctx->valid[index] = 0;
+	gtx_ca_forget_unused(dsc, ctx, index);
 }
 
 static int gtx_ca_idle_bank(struct aml_dsc *dsc)
@@ -47,6 +94,9 @@ static int gtx_ca_idle_bank(struct aml_dsc *dsc)
 		return 0;
 	for (i = 0; i < DSC_COUNT; i++)
 		if (dsc->channel[i].used)
+			return 0;
+	for (i = 0; i < FILTER_COUNT; i++)
+		if (dsc->waiting[i].owner)
 			return 0;
 	ret = gtx_dsc_route_locked(dsc, -1);
 	if (!ret)
@@ -62,6 +112,7 @@ static int gtx_ca_reset(struct gtx_ca_file *ctx)
 	for (b = 0; b < DSC_DEV_COUNT; b++) {
 		struct aml_dsc *dsc = &dvb->dsc[b];
 
+		gtx_ca_remove_waiting(dsc, ctx, -1, -1);
 		for (i = 0; i < DSC_COUNT; i++)
 			if (dsc->channel[i].owner == ctx)
 				gtx_ca_drop_channel(&dsc->channel[i]);
@@ -108,12 +159,15 @@ static bool gtx_ca_hardware_input(struct gtx_ca_file *ctx)
 		dmx->source != AM_TS_SRC_HIU && dmx->source != AM_TS_SRC_HIU1;
 }
 
-static int gtx_ca_pid(struct gtx_ca_file *ctx, const struct ca_pid *pid)
+static int gtx_ca_assign(struct gtx_ca_file *ctx, const struct ca_pid *pid,
+			 bool starting)
 {
 	struct aml_dvb *dvb = ctx->ca->dvb;
 	struct aml_dsc *dsc = NULL;
 	struct aml_dsc_channel *ch = NULL;
 	int b, i, ret = 0, err, demux = ctx->ca->demux;
+	struct aml_dmx *dmx = &dvb->dmx[demux];
+	struct gtx_waiting_pid *pending = NULL, *empty = NULL;
 	bool fresh = false;
 
 	if (pid->index < -1 || pid->index >= DSC_COUNT || pid->pid > 0x1fff)
@@ -121,6 +175,8 @@ static int gtx_ca_pid(struct gtx_ca_file *ctx, const struct ca_pid *pid)
 	if (pid->index == -1 || pid->pid == 0x1fff) {
 		for (b = 0; b < DSC_DEV_COUNT; b++) {
 			dsc = &dvb->dsc[b];
+			gtx_ca_remove_waiting(dsc, ctx, pid->index < 0 ? pid->pid : -1,
+					      pid->index < 0 ? -1 : pid->index);
 			for (i = 0; i < DSC_COUNT; i++) {
 				ch = &dsc->channel[i];
 				if (ch->owner == ctx &&
@@ -189,13 +245,60 @@ static int gtx_ca_pid(struct gtx_ca_file *ctx, const struct ca_pid *pid)
 			break;
 		}
 	}
-	if (!ch)
-		return -ENOSPC;
+	for (i = 0; i < FILTER_COUNT; i++) {
+		struct gtx_waiting_pid *w = &dsc->waiting[i];
+
+		if (!w->owner && !empty)
+			empty = w;
+		if (w->owner && w->pid == pid->pid) {
+			if (w->owner != ctx)
+				return -EBUSY;
+			pending = w;
+		}
+	}
+	if (!ch) {
+		/* Preserve eager allocation for raw CA users without demux feeds.
+		 * Under pressure a PMT reservation can wait for its first feed.
+		 * Never displace a PID consumed by a TS, section or full-TS feed.
+		 */
+		if (!starting && !gtx_ca_pid_running(dmx, pid->pid)) {
+			int old_index;
+
+			if (!dmx->ca_feeds && !dmx->ca_sections)
+				return -ENOSPC;
+			if (!pending)
+				pending = empty;
+			if (!pending)
+				return -ENOSPC;
+			old_index = pending->owner ? pending->key_index : -1;
+			*pending = (struct gtx_waiting_pid) { ctx, pid->pid, pid->index };
+			if (old_index >= 0 && old_index != pid->index)
+				gtx_ca_forget_unused(dsc, ctx, old_index);
+			return 0;
+		}
+		for (i = 0; i < DSC_COUNT; i++) {
+			struct aml_dsc_channel *victim = &dsc->channel[i];
+
+			if (victim->owner && !gtx_ca_pid_running(dmx, victim->pid)) {
+				ch = victim;
+				break;
+			}
+		}
+		if (!ch || !empty)
+			return -ENOSPC;
+	}
 	if (fresh) {
 		ret = gtx_dsc_route_locked(dsc, demux);
 		if (ret)
 			return ret;
 		dsc->ca_managed = true;
+	}
+	if (ch->owner) {
+		/* Keep the displaced reservation (and its group) until requested. */
+		struct gtx_waiting_pid *w = empty;
+
+		*w = (struct gtx_waiting_pid) { ch->owner, ch->pid, ch->key_index };
+		gtx_ca_drop_channel(ch);
 	}
 	/* Program both parities before enabling a recycled PID slot. An unset
 	 * parity is zeroed, never inherited from a previous service/session.
@@ -213,8 +316,55 @@ static int gtx_ca_pid(struct gtx_ca_file *ctx, const struct ca_pid *pid)
 	if (ret) {
 		gtx_ca_drop_channel(ch);
 		gtx_ca_idle_bank(dsc);
+	} else if (pending) {
+		int old_index = pending->key_index;
+
+		pending->owner = NULL;
+		if (old_index != pid->index)
+			gtx_ca_forget_unused(dsc, ctx, old_index);
 	}
 	return ret;
+}
+
+static int gtx_ca_pid(struct gtx_ca_file *ctx, const struct ca_pid *pid)
+{
+	return gtx_ca_assign(ctx, pid, false);
+}
+
+/* Called before accepting a TS or section feed, under the demux lock. */
+int gtx_ca_prepare_feed(struct aml_dmx *dmx, int pid)
+{
+	struct aml_dvb *dvb = dmx->demux.priv;
+	int b, i, ret;
+
+	for (b = 0; b < DSC_DEV_COUNT; b++) {
+		struct aml_dsc *dsc = &dvb->dsc[b];
+		int pending = 0, available = 0;
+
+		if (!dsc->ca_managed || dsc->dst != AM_TS_SRC_DMX0 + dmx->id)
+			continue;
+		if (pid == 0x2000) {
+			for (i = 0; i < FILTER_COUNT; i++)
+				pending += !!dsc->waiting[i].owner;
+			for (i = 0; i < DSC_COUNT; i++)
+				available += !dsc->channel[i].used;
+			if (pending > available)
+				return -ENOSPC;
+		}
+		for (i = 0; i < FILTER_COUNT; i++) {
+			struct gtx_waiting_pid *w = &dsc->waiting[i];
+			struct ca_pid request;
+
+			if (!w->owner || (pid != 0x2000 && w->pid != pid))
+				continue;
+			request.pid = w->pid;
+			request.index = w->key_index;
+			ret = gtx_ca_assign(w->owner, &request, true);
+			if (ret || pid != 0x2000)
+				return ret;
+		}
+	}
+	return 0;
 }
 
 static int gtx_ca_descr(struct gtx_ca_file *ctx, const struct ca_descr *descr)
@@ -232,7 +382,12 @@ static int gtx_ca_descr(struct gtx_ca_file *ctx, const struct ca_descr *descr)
 			if (dvb->dsc[b].channel[i].owner == ctx &&
 			    dvb->dsc[b].channel[i].key_index == descr->index)
 				found = true;
-	/* A successful key write must have an actual PID and hardware route. */
+	for (b = 0; !found && b < DSC_DEV_COUNT; b++)
+		for (i = 0; i < FILTER_COUNT; i++)
+			if (dvb->dsc[b].waiting[i].owner == ctx &&
+			    dvb->dsc[b].waiting[i].key_index == descr->index)
+				found = true;
+	/* A waiting reservation is programmed when its first feed starts. */
 	if (!found)
 		return -ENOLINK;
 	memcpy(ctx->keys[descr->index][descr->parity], descr->cw, 8);
@@ -253,6 +408,8 @@ static int gtx_ca_descr(struct gtx_ca_file *ctx, const struct ca_descr *descr)
 	return 0;
 
 failed:
+	for (b = 0; b < DSC_DEV_COUNT; b++)
+		gtx_ca_remove_waiting(&dvb->dsc[b], ctx, -1, descr->index);
 	/* Do not leave a partially updated group of elementary streams live. */
 	for (b = 0; b < DSC_DEV_COUNT; b++) {
 		for (i = 0; i < DSC_COUNT; i++) {
@@ -266,22 +423,15 @@ failed:
 	return ret;
 }
 
-static bool gtx_ca_pid_running(struct aml_dmx *dmx, int pid)
-{
-	int i;
-
-	for_each_set_bit(i, &dmx->ca_feeds, dmx->demux.feednum)
-		if (dmx->demux.feed[i].pid == pid ||
-		    dmx->demux.feed[i].pid == 0x2000)
-			return true;
-	return false;
-}
-
 void gtx_ca_stop_feed(struct aml_dmx *dmx, struct dvb_demux_feed *feed)
 {
 	struct aml_dvb *dvb = dmx->demux.priv;
 	int b, i, ret;
 
+	if (feed->type == DMX_TYPE_SEC) {
+		clear_bit(feed->index, &dmx->ca_sections);
+		return;
+	}
 	if (feed->type != DMX_TYPE_TS ||
 	    !test_and_clear_bit(feed->index, &dmx->ca_feeds))
 		return;
@@ -314,6 +464,7 @@ void gtx_ca_clear_demux(struct aml_dmx *dmx)
 
 		if (!dsc->ca_managed || dsc->source != AM_TS_SRC_DMX0 + dmx->id)
 			continue;
+		gtx_ca_remove_waiting(dsc, NULL, -1, -1);
 		for (i = 0; i < DSC_COUNT; i++)
 			if (dsc->channel[i].owner)
 				gtx_ca_drop_channel(&dsc->channel[i]);
