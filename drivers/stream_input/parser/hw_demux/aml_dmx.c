@@ -1321,6 +1321,8 @@ static irqreturn_t dmx_irq_handler(int irq_number, void *para)
 			    || 0 > (int)(audio_pts - first_audio_pts))
 				first_audio_pts = audio_pts;
 		}
+		if (!dmx->irq_handler)
+			DMX_WRITE_REG(dmx->id, STB_PTS_DTS_STATUS, pdts_status);
 	}
 
 	if (dmx->irq_handler)
@@ -1339,8 +1341,8 @@ static irqreturn_t dmx_irq_handler(int irq_number, void *para)
 			if (dmx->int_check_count > 1000) {
 				struct aml_dvb *dvb =
 				    (struct aml_dvb *)dmx->demux.priv;
-				pr_error("Too many irq (%d irq in %d ms)!\n",
-					dmx->int_check_count,
+				pr_err_ratelimited("demux%d IRQ overload: status=%#x, %d IRQs in %u ms\n",
+					dmx->id, status, dmx->int_check_count,
 					jiffies_to_msecs(jiffies -
 						      dmx->int_check_time));
 				if (dmx->fe && !dmx->in_tune)
