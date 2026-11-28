@@ -20,6 +20,7 @@
  */
 //move to define in Makefile
 
+#include <linux/gtmedia-combo.h>
 #include <linux/version.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -193,7 +194,7 @@ static void gtx_enable_demux_source(struct aml_dvb *dvb, bool enable)
 {
 	int i;
 
-	if (!of_machine_is_compatible("gtmedia,gtx-combo"))
+	if (!gtmedia_is_combo())
 		return;
 	for (i = 0; i < DMX_DEV_COUNT; i++) {
 		struct dmxdev *dmxdev = &dvb->dmx[i].dmxdev;
@@ -977,7 +978,7 @@ static int aml_dvb_asyncfifo_init(struct aml_dvb *advb,
 	asyncfifo->id = id;
 	asyncfifo->init = 0;
 	/* Keep eight service intervals in the GTX 512 KiB transport ring. */
-	asyncfifo->use_dma_cursor = of_machine_is_compatible("gtmedia,gtx-combo");
+	asyncfifo->use_dma_cursor = gtmedia_is_combo();
 	asyncfifo->flush_size = asyncfifo->use_dma_cursor ? 64 * 1024 : 256 * 1024;
 	asyncfifo->secure_enable = 0;
 	asyncfifo->blk.addr = 0;

@@ -18,6 +18,7 @@
  * Description:
  */
 #define DEBUG
+#include <linux/gtmedia-combo.h>
 #include <linux/kernel.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -7705,7 +7706,7 @@ static int vdec_probe(struct platform_device *pdev)
 	}
 
 	/* Keep the UHD decoder IRQ away from the SM1 transport FIFO on CPU 0. */
-	if (of_machine_is_compatible("gtmedia,gtx-combo") &&
+	if (gtmedia_is_combo() &&
 	    nr_cpu_ids > 2 && cpu_online(2) &&
 	    irq_set_affinity(vdec_core->isr_context[VDEC_IRQ_0].irq, cpumask_of(2)))
 		dev_warn(&pdev->dev, "could not move vdec-0 to CPU 2\n");

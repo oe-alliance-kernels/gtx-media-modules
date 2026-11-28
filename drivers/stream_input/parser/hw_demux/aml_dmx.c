@@ -18,6 +18,7 @@
  * Description:
  * AMLOGIC demux driver.
  */
+#include <linux/gtmedia-combo.h>
 #include <linux/version.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -1514,7 +1515,7 @@ int gtx_taps_init(struct aml_dmx *dmx)
 	struct dvb_demux *sw = &dmx->tap_demux;
 	int ret;
 
-	if (!of_machine_is_compatible("gtmedia,gtx-combo"))
+	if (!gtmedia_is_combo())
 		return 0;
 	sw->feednum = sw->filternum = 96;
 	sw->priv = dmx;
