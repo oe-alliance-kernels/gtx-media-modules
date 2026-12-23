@@ -1580,8 +1580,10 @@ static bool gtx_file_source;
 static u32 gtx_file_base;
 static u64 gtx_file_anchor_ns, gtx_file_packet_ns;
 
-/* The file writer delivers a batch per wakeup. Run at 90 kHz between
- * batches, and stop extrapolating when the reader pauses or starves. */
+/* The file writer delivers a batch per wakeup, so the write time of a PCR
+ * says nothing about its place in the stream. Like the Dream demux on its
+ * dvr path, set the clock once and let it run at 90 kHz; only a jump in
+ * the stream or a pause of the writer sets it again. */
 static u32 gtx_file_ticks(u64 ns)
 {
 	return div_u64(ns * 9, 100000);
@@ -1597,19 +1599,14 @@ void gtx_pcr_file_update(int demux, u32 pcr, bool discontinuity)
 	if (!gtx_file_source || gtx_pcr_demux != demux)
 		goto out;
 	now = ktime_get_ns();
+	error = (s32)(pcr - gtx_file_base - gtx_file_ticks(now - gtx_file_anchor_ns));
 	if (!gtx_file_packet_ns || discontinuity ||
-	    now - gtx_file_packet_ns > NSEC_PER_SEC / 2) {
+	    now - gtx_file_packet_ns > NSEC_PER_SEC / 2 ||
+	    error > 90000 || error < -90000) {
 		gtx_first_pcr = gtx_file_base = pcr;
-	} else {
-		u32 predicted = gtx_file_base + gtx_file_ticks(now - gtx_file_anchor_ns);
-
-		error = (s32)(pcr - predicted);
-		if (error > 22500 || error < -22500)
-			gtx_first_pcr = gtx_file_base = pcr;
-		else
-			gtx_file_base = predicted + error / 16;
+		gtx_file_anchor_ns = now;
 	}
-	gtx_file_anchor_ns = gtx_file_packet_ns = now;
+	gtx_file_packet_ns = now;
 out:
 	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
 }
@@ -1691,10 +1688,10 @@ static u32 gtx_read_pcr(int demux)
 	spin_lock_irqsave(&gtx_pcr_lock, flags);
 	if (gtx_file_source || demux != gtx_pcr_demux) {
 		if (gtx_file_source && demux == gtx_pcr_demux && gtx_file_packet_ns) {
-			u64 elapsed = ktime_get_ns() - gtx_file_anchor_ns;
+			u64 now = ktime_get_ns();
 
-			if (elapsed <= NSEC_PER_SEC / 2)
-				value = gtx_file_base + gtx_file_ticks(elapsed);
+			if (now - gtx_file_packet_ns <= NSEC_PER_SEC / 2)
+				value = gtx_file_base + gtx_file_ticks(now - gtx_file_anchor_ns);
 		}
 		spin_unlock_irqrestore(&gtx_pcr_lock, flags);
 		return value;
