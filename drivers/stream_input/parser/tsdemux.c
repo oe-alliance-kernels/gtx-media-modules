@@ -1612,6 +1612,25 @@ out:
 }
 EXPORT_SYMBOL_GPL(gtx_pcr_file_update);
 
+/* A descrambler that raises its delay feeds the stream that much later:
+ * set the clock of the dvr path to the given time and run on from there,
+ * as the Dream demux does for DMX_SET_PCR. */
+int gtx_pcr_file_set(int demux, u32 pcr)
+{
+	unsigned long flags;
+	int ret = -EINVAL;
+
+	spin_lock_irqsave(&gtx_pcr_lock, flags);
+	if (gtx_file_source && gtx_pcr_demux == demux && gtx_file_packet_ns) {
+		gtx_file_base = pcr;
+		gtx_file_anchor_ns = ktime_get_ns();
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_file_set);
+
 int gtx_pcr_clock_divider(void)
 {
 	struct device_node *node;

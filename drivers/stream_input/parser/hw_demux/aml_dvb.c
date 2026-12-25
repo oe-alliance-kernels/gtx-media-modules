@@ -44,11 +44,13 @@
 #include <linux/reset.h>
 #include <linux/of_gpio.h>
 #include <linux/amlogic/media/utils/amstream.h>
+#include <media/aml_demux_ext.h>
 #include <linux/amlogic/media/registers/cpu_version.h>
 #include <linux/clk.h>
 #include <linux/of_irq.h>
 #include <linux/compat.h>
 
+#include "../gtx_pcr.h"
 #include "c_stb_define.h"
 #include "c_stb_regs_define.h"
 #include "aml_dvb.h"
@@ -223,6 +225,29 @@ static void aml_dvb_dmx_release(struct aml_dvb *advb, struct aml_dmx *dmx)
 	pr_inf("[dmx_kpi] %s Exit.\n", __func__);
 }
 
+/* the clock tsync runs by: the hardware PCR, or the clock of the dvr path */
+static int gtx_dmx_get_stc(struct dmx_demux *demux, unsigned int num,
+			   u64 *stc, unsigned int *base)
+{
+	struct aml_dmx *dmx = container_of(demux, struct aml_dmx, demux.dmx);
+	u64 pcr = 0;
+	int ret = tsdemux_get_pcr(dmx->id, num, &pcr);
+
+	*base = 1;
+	*stc = pcr;
+	return ret ? -ENODATA : 0;
+}
+
+static int gtx_dmx_set_pcr(struct dmx_demux *demux, u32 pcr)
+{
+	struct aml_dmx *dmx = container_of(demux, struct aml_dmx, demux.dmx);
+
+	return gtx_pcr_file_set(dmx->id, pcr);
+}
+
+/* looked up at run time: the module also loads on a kernel without it */
+static typeof(&dmxdev_pcr_set_register) gtx_pcr_set_register;
+
 static int aml_dvb_dmx_init(struct aml_dvb *advb, struct aml_dmx *dmx, int id)
 {
 	int i, ret;
@@ -276,6 +301,8 @@ static int aml_dvb_dmx_init(struct aml_dvb *advb, struct aml_dmx *dmx, int id)
 		pr_error("dvb_dmx failed: error %d\n", ret);
 		goto error_dmx_init;
 	}
+
+	dmx->demux.dmx.get_stc = gtx_dmx_get_stc;
 
 	ret = gtx_taps_init(dmx);
 	if (ret < 0)
@@ -2779,6 +2806,9 @@ static int aml_dvb_probe(struct platform_device *pdev)
 #endif
 
 	gtx_enable_demux_source(advb, true);
+	gtx_pcr_set_register = symbol_get(dmxdev_pcr_set_register);
+	if (gtx_pcr_set_register)
+		gtx_pcr_set_register(gtx_dmx_set_pcr);
 
 	return 0;
 
@@ -2814,6 +2844,11 @@ static int aml_dvb_remove(struct platform_device *pdev)
 
 	padapter = aml_dvb_get_adapter(advb->dev);
 
+	if (gtx_pcr_set_register) {
+		gtx_pcr_set_register(NULL);
+		symbol_put(dmxdev_pcr_set_register);
+		gtx_pcr_set_register = NULL;
+	}
 	gtx_enable_demux_source(advb, false);
 	tsdemux_set_ops(NULL);
 
