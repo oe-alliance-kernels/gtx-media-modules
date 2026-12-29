@@ -2592,6 +2592,7 @@ static int aml_dvb_probe(struct platform_device *pdev)
 	memset(advb, 0, sizeof(aml_dvb_device));
 
 	spin_lock_init(&advb->slock);
+	gtx_live_pcr_init(advb);
 	mutex_init(&advb->ca_mutex);
 
 	advb->dev = &pdev->dev;
@@ -2851,6 +2852,7 @@ static int aml_dvb_remove(struct platform_device *pdev)
 		gtx_pcr_set_register = NULL;
 	}
 	gtx_enable_demux_source(advb, false);
+	cancel_work_sync(&advb->live_pcr_work);
 	tsdemux_set_ops(NULL);
 
 	aml_unregist_dmx_class();
