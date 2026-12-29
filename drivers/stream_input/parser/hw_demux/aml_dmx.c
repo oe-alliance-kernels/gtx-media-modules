@@ -478,6 +478,7 @@ static void dmxn_op_chan(int dmx, int ch, int(*op)(int, int), int ch_op)
 static int dmx_remove_feed(struct aml_dmx *dmx, struct dvb_demux_feed *feed);
 static void reset_async_fifos(struct aml_dvb *dvb);
 static int dmx_add_feed(struct aml_dmx *dmx, struct dvb_demux_feed *feed);
+static int dmx_get_chan(struct aml_dmx *dmx, int pid);
 static int dmx_smallsec_set(struct aml_smallsec *ss, int enable, int bufsize,
 				int force);
 static int dmx_timeout_set(struct aml_dmxtimeout *dto, int enable,
@@ -1421,6 +1422,117 @@ static void gtx_fifo_put(struct aml_dmx *dmx)
 		dmx_enable(dmx);
 }
 
+/* give the PCR of the demux on the tuner back, dvb->slock held */
+static void gtx_live_pcr_drop(struct aml_dvb *dvb)
+{
+	struct aml_dmx *dmx;
+
+	if (dvb->live_pcr_dmx < 0)
+		return;
+	dmx = &dvb->dmx[dvb->live_pcr_dmx];
+	gtx_pcr_file_live(dvb->live_pcr_file, -1);
+	if (dvb->live_pcr_slot)
+		DMX_WRITE_REG(dmx->id, PCR90K_CTL, 0);
+	if (dvb->live_pcr_chan >= 0)
+		dmx_free_chan(dmx, dvb->live_pcr_chan);
+	dvb->live_pcr_dmx = -1;
+	dvb->live_pcr_chan = -1;
+	dvb->live_pcr_slot = false;
+}
+
+/* a descrambler or player starts or stops to feed the PCR of this demux */
+static void gtx_live_pcr_file(struct aml_dmx *dmx, bool start)
+{
+	struct aml_dvb *dvb = dmx->demux.priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dvb->slock, flags);
+	if (start || dvb->live_pcr_file == dmx->id) {
+		gtx_live_pcr_drop(dvb);
+		dvb->live_pcr_file = start ? dmx->id : -1;
+	}
+	spin_unlock_irqrestore(&dvb->slock, flags);
+}
+
+/* run the PCR of this demux by the pid; dvb->slock held */
+static bool gtx_live_pcr_take(struct aml_dvb *dvb, struct aml_dmx *dmx, int pid)
+{
+	int chan = dmx_get_chan(dmx, pid), divider;
+
+	if (DMX_READ_REG(dmx->id, PCR90K_CTL) & BIT(12)) {
+		/* the PCR of the owner: read along if it is this pid */
+		if (chan < 0 || (DMX_READ_REG(dmx->id, ASSIGN_PID_NUMBER) & 0x1f) != chan)
+			return false;
+	} else {
+		divider = gtx_pcr_clock_divider();
+		if (divider < 0)
+			return false;
+		if (chan < 0) {
+			if (dmx->channel[3].used)
+				return false;
+			chan = dmx_alloc_chan(dmx, DMX_TYPE_TS, DMX_PES_PCR, pid);
+			if (chan < 0)
+				return false;
+			dmx->channel[chan].feed = NULL;
+			dmx->channel[chan].dvr_feed = NULL;
+			dvb->live_pcr_chan = chan;
+		}
+		/* no old time: it must not pass for the one of this pid */
+		DMX_WRITE_REG(dmx->id, PCR_DEMUX, 0);
+		DMX_WRITE_REG(dmx->id, ASSIGN_PID_NUMBER, chan);
+		DMX_WRITE_REG(dmx->id, PCR90K_CTL, BIT(12) | divider);
+		dvb->live_pcr_slot = true;
+	}
+	dvb->live_pcr_dmx = dmx->id;
+	dvb->live_pcr_pid = pid;
+	gtx_pcr_file_live(dvb->live_pcr_file, dmx->id);
+	return true;
+}
+
+/* The descrambler reads the service with taps on a demux on the tuner, and may
+ * write it under other pids. Try the next pid tapped; the file clock runs by
+ * it if its PCR fits, else this is called again. */
+static void gtx_live_pcr_search(struct work_struct *work)
+{
+	struct aml_dvb *dvb = container_of(work, struct aml_dvb, live_pcr_work);
+	unsigned int i, n;
+	unsigned long flags;
+	bool found = false;
+
+	spin_lock_irqsave(&dvb->slock, flags);
+	gtx_live_pcr_drop(dvb);
+	spin_unlock_irqrestore(&dvb->slock, flags);
+	for (i = 1; i <= DMX_DEV_COUNT * FILTER_COUNT && !found; i++) {
+		struct dvb_demux_feed *feed = NULL;
+		struct aml_dmx *dmx;
+
+		n = (dvb->live_pcr_tried + i) % (DMX_DEV_COUNT * FILTER_COUNT);
+		dmx = &dvb->dmx[n / FILTER_COUNT];
+		if (dmx->id < 0 || !dmx->tap_demux.feed)
+			continue;
+		/* start and stop of the taps */
+		mutex_lock(&dmx->demux.mutex);
+		if (dmx->tap_feeds[n % FILTER_COUNT])
+			feed = dmx->tap_feeds[n % FILTER_COUNT]->priv;
+		spin_lock_irqsave(&dvb->slock, flags);
+		if (feed && dvb->live_pcr_file >= 0 && dvb->live_pcr_file != dmx->id &&
+		    dmx->demux.dmx.frontend && dmx->demux.dmx.frontend != &dmx->mem_fe)
+			found = gtx_live_pcr_take(dvb, dmx, feed->pid);
+		spin_unlock_irqrestore(&dvb->slock, flags);
+		mutex_unlock(&dmx->demux.mutex);
+		if (found)
+			dvb->live_pcr_tried = n;
+	}
+}
+
+void gtx_live_pcr_init(struct aml_dvb *dvb)
+{
+	INIT_WORK(&dvb->live_pcr_work, gtx_live_pcr_search);
+	dvb->live_pcr_file = -1;
+	dvb->live_pcr_dmx = -1;
+	dvb->live_pcr_chan = -1;
+}
+
 /* TS taps already own a reference through aml_dmx_hw_start_feed(). */
 static int gtx_start_sw_feed(struct dvb_demux_feed *feed)
 {
@@ -1506,6 +1618,8 @@ static int gtx_file_decoder_packet(struct dvb_demux_feed *feed,
 	pcr = ((u32)buf[6] << 25) | (buf[7] << 17) | (buf[8] << 9) |
 	      (buf[9] << 1) | (buf[10] >> 7);
 	gtx_pcr_file_update(dmx->id, pcr, buf[5] & 0x80);
+	if (gtx_pcr_file_search(dmx->id))
+		schedule_work(&((struct aml_dvb *)dmx->demux.priv)->live_pcr_work);
 	return 0;
 }
 
@@ -5478,8 +5592,10 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 	/* dvr writes feed this demux directly through dvbdmx_write(). */
 	if (dmx->tap_demux.feed && dmx->demux.dmx.frontend == &dmx->mem_fe) {
 		dvbdmxfeed->priv = &dmx->mem_fe;
-		if (primary_pcr)
+		if (primary_pcr) {
 			gtx_pcr_file_start(dmx->id);
+			gtx_live_pcr_file(dmx, true);
+		}
 		return 0;
 	}
 
@@ -5495,6 +5611,10 @@ int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 			return ret;
 	}
 	spin_lock_irqsave(&dvb->slock, flags);
+	/* this feed needs the pid or the PCR itself */
+	if (dvb->live_pcr_dmx == dmx->id && !selective &&
+	    (primary_pcr || dvbdmxfeed->pid == dvb->live_pcr_pid))
+		gtx_live_pcr_drop(dvb);
 	ret = gtx_ca_prepare_feed(dmx, dvbdmxfeed->pid);
 	if (ret) {
 		spin_unlock_irqrestore(&dvb->slock, flags);
@@ -5535,8 +5655,10 @@ int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed)
 	/* dvr may already have restored the previous frontend on close. */
 	if (dvbdmxfeed->priv == &dmx->mem_fe) {
 		if (dvbdmxfeed->type == DMX_TYPE_TS && dvbdmxfeed->pes_type == DMX_PES_PCR0 &&
-		    (dvbdmxfeed->ts_type & TS_DECODER))
+		    (dvbdmxfeed->ts_type & TS_DECODER)) {
+			gtx_live_pcr_file(dmx, false);
 			gtx_pcr_file_stop(dmx->id);
+		}
 		dvbdmxfeed->priv = NULL;
 		return 0;
 	}

@@ -1579,6 +1579,13 @@ static DEFINE_SPINLOCK(gtx_pcr_lock);
 static bool gtx_file_source;
 static u32 gtx_file_base;
 static u64 gtx_file_anchor_ns, gtx_file_packet_ns;
+static int gtx_live_demux = -1;		/* runs by the tuner, or -1 */
+static bool gtx_live_locked;
+static u32 gtx_live_offset, gtx_live_pcr;
+static u64 gtx_live_ns, gtx_live_search_ns;
+
+#define GTX_LIVE_STEP		(5 * 90)	/* drift between two looks */
+#define GTX_LIVE_DELAY_MAX	(10 * 90000)	/* the file behind the tuner */
 
 /* The file writer delivers a batch per wakeup, so the write time of a PCR
  * says nothing about its place in the stream. Like the Dream demux on its
@@ -1587,6 +1594,47 @@ static u64 gtx_file_anchor_ns, gtx_file_packet_ns;
 static u32 gtx_file_ticks(u64 ns)
 {
 	return div_u64(ns * 9, 100000);
+}
+
+static u32 gtx_hw_pcr(int demux)
+{
+	switch (demux) {
+	case 0: return READ_DEMUX_REG(PCR_DEMUX);
+	case 1: return READ_DEMUX_REG(PCR_DEMUX_2);
+	case 2: return READ_DEMUX_REG(PCR_DEMUX_3);
+	default: return 0;
+	}
+}
+
+/* The crystal of the box is tens of ppm off the clock of the sender, over an
+ * hour that makes the audio late for good. While a demux on the tuner receives
+ * the same PCR, its hardware clock is the clock of the sender: stay a fixed
+ * time behind it. When it jumps or stands still (another service, no signal)
+ * run on alone and take the distance anew. Under gtx_pcr_lock. */
+static bool gtx_file_follow(u64 now)
+{
+	u32 clock, live;
+	s32 step;
+
+	if (gtx_live_demux < 0)
+		return false;
+	live = gtx_hw_pcr(gtx_live_demux);
+	if (live == gtx_live_pcr && now - gtx_live_ns < NSEC_PER_MSEC)
+		return gtx_live_locked;
+	clock = gtx_file_base + gtx_file_ticks(now - gtx_file_anchor_ns);
+	step = live - gtx_live_offset - clock;
+	if (gtx_live_locked && live != gtx_live_pcr &&
+	    step <= GTX_LIVE_STEP && step >= -GTX_LIVE_STEP) {
+		gtx_file_base = live - gtx_live_offset;
+		gtx_file_anchor_ns = now;
+	} else {
+		gtx_live_offset = live - clock;
+		gtx_live_locked = live != gtx_live_pcr &&
+			gtx_live_offset < GTX_LIVE_DELAY_MAX;
+	}
+	gtx_live_pcr = live;
+	gtx_live_ns = now;
+	return gtx_live_locked;
 }
 
 void gtx_pcr_file_update(int demux, u32 pcr, bool discontinuity)
@@ -1598,19 +1646,55 @@ void gtx_pcr_file_update(int demux, u32 pcr, bool discontinuity)
 	spin_lock_irqsave(&gtx_pcr_lock, flags);
 	if (!gtx_file_source || gtx_pcr_demux != demux)
 		goto out;
-	now = ktime_get_ns();
+	now = ktime_get_raw_ns();
 	error = (s32)(pcr - gtx_file_base - gtx_file_ticks(now - gtx_file_anchor_ns));
 	if (!gtx_file_packet_ns || discontinuity ||
 	    now - gtx_file_packet_ns > NSEC_PER_SEC / 2 ||
 	    error > 90000 || error < -90000) {
 		gtx_first_pcr = gtx_file_base = pcr;
 		gtx_file_anchor_ns = now;
+		gtx_live_locked = false;
 	}
 	gtx_file_packet_ns = now;
+	if (gtx_file_follow(now))
+		gtx_live_search_ns = now;
 out:
 	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
 }
 EXPORT_SYMBOL_GPL(gtx_pcr_file_update);
+
+/* true, twice a second: no demux on the tuner to run by, look for one */
+bool gtx_pcr_file_search(int demux)
+{
+	unsigned long flags;
+	bool search = false;
+	u64 now;
+
+	spin_lock_irqsave(&gtx_pcr_lock, flags);
+	now = ktime_get_raw_ns();
+	if (gtx_file_source && gtx_pcr_demux == demux && !gtx_live_locked &&
+	    now - gtx_live_search_ns > NSEC_PER_SEC / 2) {
+		gtx_live_search_ns = now;
+		search = true;
+	}
+	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
+	return search;
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_file_search);
+
+/* the demux on the tuner that receives the PCR of the file, -1 for none */
+void gtx_pcr_file_live(int demux, int live)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gtx_pcr_lock, flags);
+	if (gtx_file_source && gtx_pcr_demux == demux) {
+		gtx_live_demux = live;
+		gtx_live_locked = false;
+	}
+	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
+}
+EXPORT_SYMBOL_GPL(gtx_pcr_file_live);
 
 /* A descrambler that raises its delay feeds the stream that much later:
  * set the clock of the dvr path to the given time and run on from there,
@@ -1623,7 +1707,8 @@ int gtx_pcr_file_set(int demux, u32 pcr)
 	spin_lock_irqsave(&gtx_pcr_lock, flags);
 	if (gtx_file_source && gtx_pcr_demux == demux && gtx_file_packet_ns) {
 		gtx_file_base = pcr;
-		gtx_file_anchor_ns = ktime_get_ns();
+		gtx_file_anchor_ns = ktime_get_raw_ns();
+		gtx_live_locked = false;
 		ret = 0;
 	}
 	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
@@ -1658,6 +1743,8 @@ static void gtx_pcr_start(int demux, bool file)
 	WRITE_ONCE(gtx_first_pcr, 0);
 	gtx_file_packet_ns = 0;
 	gtx_file_source = file;
+	gtx_live_demux = -1;
+	gtx_live_locked = false;
 	WRITE_ONCE(gtx_pcr_demux, demux);
 	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
 }
@@ -1707,7 +1794,7 @@ static u32 gtx_read_pcr(int demux)
 	spin_lock_irqsave(&gtx_pcr_lock, flags);
 	if (gtx_file_source || demux != gtx_pcr_demux) {
 		if (gtx_file_source && demux == gtx_pcr_demux && gtx_file_packet_ns) {
-			u64 now = ktime_get_ns();
+			u64 now = ktime_get_raw_ns();
 
 			if (now - gtx_file_packet_ns <= NSEC_PER_SEC / 2)
 				value = gtx_file_base + gtx_file_ticks(now - gtx_file_anchor_ns);
@@ -1716,12 +1803,7 @@ static u32 gtx_read_pcr(int demux)
 		return value;
 	}
 	spin_unlock_irqrestore(&gtx_pcr_lock, flags);
-	switch (demux) {
-	case 0: return READ_DEMUX_REG(PCR_DEMUX);
-	case 1: return READ_DEMUX_REG(PCR_DEMUX_2);
-	case 2: return READ_DEMUX_REG(PCR_DEMUX_3);
-	default: return 0;
-	}
+	return gtx_hw_pcr(demux);
 }
 
 int tsdemux_get_pcr(int demux_device_index, int index, u64 *pcr)

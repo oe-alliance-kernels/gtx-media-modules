@@ -9,6 +9,8 @@ void gtx_pcr_select(int demux);
 void gtx_pcr_file_start(int demux);
 void gtx_pcr_file_stop(int demux);
 void gtx_pcr_file_update(int demux, u32 pcr, bool discontinuity);
+bool gtx_pcr_file_search(int demux);
+void gtx_pcr_file_live(int demux, int live);
 int gtx_pcr_file_set(int demux, u32 pcr);
 void gtx_pcr_release(int demux);
 

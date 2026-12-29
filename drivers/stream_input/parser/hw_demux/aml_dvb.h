@@ -360,6 +360,16 @@ struct aml_dvb {
 	unsigned long        sub_pages;
 	unsigned long        sub_pages_map;
 	int                  sub_buf_len;
+
+	/* The hardware PCR of a demux on the tuner, for the clock of the demux
+	 * a descrambler feeds. Under slock, demux numbers are -1 for none. */
+	struct work_struct   live_pcr_work;
+	int                  live_pcr_file;	/* demux fed from dvr */
+	int                  live_pcr_dmx;	/* demux on the tuner */
+	int                  live_pcr_pid;	/* its PCR pid */
+	int                  live_pcr_chan;	/* channel taken there */
+	bool                 live_pcr_slot;	/* PCR slot taken there */
+	unsigned int         live_pcr_tried;	/* last tap feed tried */
 };
 
 
@@ -367,6 +377,7 @@ struct aml_dvb {
 extern int aml_dmx_hw_init(struct aml_dmx *dmx);
 extern int aml_dmx_hw_deinit(struct aml_dmx *dmx);
 int gtx_taps_init(struct aml_dmx *dmx);
+void gtx_live_pcr_init(struct aml_dvb *dvb);
 extern int aml_dmx_hw_start_feed(struct dvb_demux_feed *dvbdmxfeed);
 extern int aml_dmx_hw_stop_feed(struct dvb_demux_feed *dvbdmxfeed);
 extern int aml_dmx_hw_set_idle_source(struct dmx_demux *demux, dmx_source_t src);
